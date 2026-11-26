@@ -3,7 +3,6 @@
   pkgs,
   unstable,
   ghfs,
-  docfs,
   system,
   lumen,
   claude-code-nix,
@@ -122,6 +121,7 @@ in {
     # huge_directory's local `git clone` fails inside the darwin build sandbox.
     package = ghfs.packages.${system}.default.overrideAttrs (old: {
       checkFlags = (old.checkFlags or []) ++ ["--skip=huge_directory"];
+      dontCargoUseSystemLibs = true;
     });
   };
 
@@ -240,7 +240,6 @@ in {
       btop
       ncdu
       lumen.packages.${system}.default
-      docfs.packages.${system}.default
 
       cachix
       typst
@@ -256,6 +255,7 @@ in {
       pulumiPackages.pulumi-nodejs
       pulumiPackages.pulumi-python
       pulumiPackages.pulumi-go
+      awscli2
 
       starship
       fish

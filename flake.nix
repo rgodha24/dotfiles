@@ -20,10 +20,6 @@
       url = "github:rgodha24/ghfs";
       inputs.nixpkgs.follows = "pkgsunstable";
     };
-    docfs = {
-      url = "github:rgodha24/docfs";
-      inputs.nixpkgs.follows = "pkgsunstable";
-    };
     lumen = {
       url = "github:rgodha24/lumen";
     };
@@ -43,9 +39,9 @@
       url = "github:lukasl-dev/pi.nix";
       inputs.nixpkgs.follows = "pkgsunstable";
     };
-    # npm dist-tag metadata for the prebuilt t3 nightly; `nix flake update t3code` bumps it
+    # bump: swap the version in this URL (asset: t3-<version>-linux-x64.tar.gz from pingdotgg/t3code releases)
     t3code = {
-      url = "file+https://registry.npmjs.org/@t3code%2Ft3-linux-x64/nightly";
+      url = "file+https://github.com/pingdotgg/t3code/releases/download/v0.1.12-nightly.20261124.5209/t3-0.1.12-nightly.20261124.5209-linux-x64.tar.gz";
       flake = false;
     };
   };
@@ -59,7 +55,6 @@
     t3code,
     fenix,
     ghfs,
-    docfs,
     lumen,
     claude-code-nix,
     codex-cli-nix,
@@ -105,7 +100,7 @@
     homeConfigurations.nixos = home-manager.lib.homeManagerConfiguration {
       pkgs = pkgsFor linuxSystem;
       extraSpecialArgs = {
-        inherit unstable pkgsunstable fenixPkgs ghfs docfs lumen claude-code-nix codex-cli-nix herdr pi neovim-pin t3code;
+        inherit unstable pkgsunstable fenixPkgs ghfs lumen claude-code-nix codex-cli-nix herdr pi neovim-pin t3code;
         system = linuxSystem;
       };
       modules = [
@@ -121,7 +116,6 @@
         unstable = unstableFor darwinSystem;
         username = "rohangodha";
         inherit ghfs;
-        inherit docfs;
         inherit lumen;
         inherit claude-code-nix;
         inherit codex-cli-nix;

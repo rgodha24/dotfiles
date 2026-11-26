@@ -3,22 +3,18 @@
   lib,
   pkgs,
   unstable,
-  system,
-  claude-code-nix,
-  codex-cli-nix,
   t3code,
   ...
 }: let
-  meta = builtins.fromJSON (builtins.readFile t3code);
+  t3codeVersion = "0.1.12-nightly.20261124.5209";
 
   t3code-unwrapped = unstable.stdenv.mkDerivation {
     pname = "t3code-unwrapped";
-    inherit (meta) version;
+    version = t3codeVersion;
 
-    src = unstable.fetchurl {
-      url = meta.dist.tarball;
-      hash = meta.dist.integrity;
-    };
+    src = t3code;
+    sourceRoot = "t3-${t3codeVersion}-linux-x64";
+    unpackCmd = "tar -xzf $curSrc";
 
     nativeBuildInputs = lib.optionals unstable.stdenv.hostPlatform.isLinux [
       unstable.autoPatchelfHook
@@ -30,6 +26,7 @@
     dontStrip = true;
     dontConfigure = true;
     dontBuild = true;
+    autoPatchelfIgnoreMissingDeps = true;
 
     installPhase = ''
       runHook preInstall
@@ -43,16 +40,51 @@
     meta = {
       description = "T3 Code CLI (prebuilt upstream release)";
       homepage = "https://t3.codes";
-      changelog = "https://github.com/pingdotgg/t3code/releases/tag/v${meta.version}";
+      changelog = "https://github.com/pingdotgg/t3code/releases/tag/v${t3codeVersion}";
       license = lib.licenses.mit;
       mainProgram = "t3";
       platforms = ["x86_64-linux"];
     };
   };
 
+  # bump: curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+  antigravityCliVersion = "1.5.16-5250855658717184";
+  antigravityCli = unstable.stdenv.mkDerivation {
+    pname = "antigravity-cli";
+    version = antigravityCliVersion;
+
+    src = unstable.fetchurl {
+      url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/${antigravityCliVersion}/linux-x64/cli_linux_x64.tar.gz";
+      hash = "sha256-m9qyNNBrrRphviMhByZS6wa+eLr/Gsv65HMx2loJCrw=";
+    };
+
+    nativeBuildInputs = [unstable.autoPatchelfHook];
+    buildInputs = [unstable.stdenv.cc.cc.lib];
+
+    dontStrip = true;
+    dontConfigure = true;
+    dontBuild = true;
+
+    sourceRoot = ".";
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p $out/bin
+      install -Dm755 antigravity $out/bin/agy
+      runHook postInstall
+    '';
+
+    meta = {
+      description = "Google Antigravity CLI (agy)";
+      homepage = "https://antigravity.google";
+      license = lib.licenses.unfree;
+      sourceProvenance = [lib.sourceTypes.binaryNativeCode];
+      mainProgram = "agy";
+      platforms = ["x86_64-linux"];
+    };
+  };
+
   runtimePackages = [
-    claude-code-nix.packages.${system}.default
-    codex-cli-nix.packages.${system}.default
     pkgs.git
     pkgs.gh
   ];
@@ -65,14 +97,14 @@
     postBuild = ''
       rm $out/bin/t3
       makeBinaryWrapper $out/libexec/t3code/t3 $out/bin/t3 \
-        --prefix PATH : ${lib.makeBinPath runtimePackages}
+        --prefix PATH : "${config.home.homeDirectory}/.nix-profile/bin:${lib.makeBinPath runtimePackages}"
     '';
     passthru.unwrapped = t3code-unwrapped;
   };
 
   t3Home = "${config.home.homeDirectory}/.t3";
 in {
-  home.packages = [t3code-wrapped];
+  home.packages = [t3code-wrapped antigravityCli];
 
   systemd.user.startServices = "sd-switch";
 

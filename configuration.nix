@@ -146,6 +146,11 @@
       unstable.cudaPackages_13.cudatoolkit
       unstable.cudaPackages_13.libcublas
       unstable.cudaPackages_13.cudnn
+      # tesser device host (hostd runs as a systemd service, needs these on PATH)
+      xfsprogs
+      nftables
+      wireguard-tools
+      conntrack-tools
     ])
     ++ [home-manager.packages.${pkgs.stdenv.hostPlatform.system}.home-manager];
 

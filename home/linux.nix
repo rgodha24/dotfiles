@@ -68,6 +68,9 @@
     Nice = 19;
     IOSchedulingClass = "idle";
     MemoryMax = "1G";
+    # without this a leak swaps for days (seen: 14G) and every request
+    # page-faults; fail fast instead and let Restart=on-failure recover.
+    MemorySwapMax = "256M";
   };
 
   services.hyprpaper.enable = true;
