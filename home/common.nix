@@ -1,6 +1,7 @@
 {
   config,
   pkgs,
+  lib,
   unstable,
   ghfs,
   system,
@@ -208,6 +209,13 @@ in {
     recursive = true;
   };
 
+  # lazy-lock.json stays a writable real file so lazy.nvim can write its state;
+  # each nixup refreshes it from the repo pin
+  home.file.".config/nvim/lazy-lock.json".enable = false;
+  home.activation.nvimLazyLock = lib.hm.dag.entryAfter ["writeBoundary"] ''
+    run install -D -m644 ${../nvim/lazy-lock.json} "$HOME/.config/nvim/lazy-lock.json"
+  '';
+
   # SSH allowed signers for git commit verification
   home.file.".ssh/allowed_signers".text = ''
     git@rohangodha.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBGSYGWEg9n6XlaYavB1MyYk+H6IEBPec5DYLGWz6lPm rgodha@nixos
@@ -242,9 +250,6 @@ in {
       lumen.packages.${system}.default
 
       cachix
-      typst
-      typstyle
-      typst-live
       taplo
       just
       delta
@@ -273,14 +278,11 @@ in {
       alejandra
       unstable.tailwindcss-language-server
       pyright
-      unstable.tinymist
       luajitPackages.tiktoken_core
       lynx
 
       jdk21
-      jdt-language-server
       go
-      gopls
       typescript
       nodejs_20
       cargo-lambda
