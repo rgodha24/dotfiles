@@ -20,10 +20,10 @@ its floor, the pick fails with a model cooldown until the soonest reset.
  create mode 100644 sdk/cliproxy/auth/soonest_reset_reserve_test.go
 
 diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
-index 7b6cb0d..0a2818d 100644
+index 1293daac..b642bf66 100644
 --- a/sdk/cliproxy/auth/scheduler.go
 +++ b/sdk/cliproxy/auth/scheduler.go
-@@ -564,6 +564,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+@@ -681,6 +681,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
  					continue
  				}
  				rank := shard.soonestResetRankLocked(entry, now)
@@ -33,7 +33,7 @@ index 7b6cb0d..0a2818d 100644
  				if best == nil || soonestResetPrefers(rank, entry.auth.ID, bestRank, best.auth.ID) {
  					best = entry
  					bestShard = shard
-@@ -1780,6 +1783,9 @@ func (m *modelScheduler) pickSoonestResetLocked(view *readyView, predicate func(
+@@ -1963,6 +1966,9 @@ func (m *modelScheduler) pickSoonestResetLocked(view *readyView, predicate func(
  			continue
  		}
  		rank := m.soonestResetRankLocked(entry, now)
@@ -44,10 +44,10 @@ index 7b6cb0d..0a2818d 100644
  			best = entry
  			bestRank = rank
 diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
-index aabb68d..892cc2e 100644
+index 960b70ce..0eb3edd4 100644
 --- a/sdk/cliproxy/auth/selector.go
 +++ b/sdk/cliproxy/auth/selector.go
-@@ -841,10 +841,15 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
+@@ -1278,10 +1278,15 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
  	if err != nil {
  		return nil, err
  	}
@@ -64,8 +64,8 @@ index aabb68d..892cc2e 100644
  }
  
  func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
-@@ -1187,6 +1192,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
- 	if err != nil {
+@@ -1875,6 +1880,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	if err != nil && !s.rebindNeverForModel(model) && !isKeepalive {
  		return nil, err
  	}
 +	if _, ok := s.fallback.(*SoonestResetSelector); ok {
@@ -80,7 +80,7 @@ index aabb68d..892cc2e 100644
  
  	modelKey := canonicalModelKey(model)
 diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
-index 77e23b7..5844f99 100644
+index 77e23b70..5844f99c 100644
 --- a/sdk/cliproxy/auth/soonest_reset.go
 +++ b/sdk/cliproxy/auth/soonest_reset.go
 @@ -36,6 +36,25 @@ const (
@@ -312,7 +312,7 @@ index 77e23b7..5844f99 100644
  	var others []quotaWindow
 diff --git a/sdk/cliproxy/auth/soonest_reset_reserve_test.go b/sdk/cliproxy/auth/soonest_reset_reserve_test.go
 new file mode 100644
-index 0000000..8803ec3
+index 00000000..8803ec3b
 --- /dev/null
 +++ b/sdk/cliproxy/auth/soonest_reset_reserve_test.go
 @@ -0,0 +1,126 @@
@@ -442,6 +442,3 @@ index 0000000..8803ec3
 +		t.Fatalf("usable later reset should rank before a reserve with a sooner reset: %+v vs %+v", ranks[1], ranks[0])
 +	}
 +}
--- 
-2.50.1
-

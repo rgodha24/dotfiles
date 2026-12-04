@@ -50,10 +50,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 sdk/cliproxy/auth/soonest_reset_test.go
 
 diff --git a/config.example.yaml b/config.example.yaml
-index 5ad9b0effde..5b1c1385566 100644
+index 88eb6a18..583b035b 100644
 --- a/config.example.yaml
 +++ b/config.example.yaml
-@@ -156,10 +156,25 @@ access:
+@@ -185,7 +185,7 @@ access:
  
  # Routing strategy for selecting credentials when multiple match.
  routing:
@@ -61,6 +61,10 @@ index 5ad9b0effde..5b1c1385566 100644
 +  strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first, soonest-reset
    # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
    # Non-positive weights exclude the credential while this strategy is active.
+   # Sticky requests (including inherited and LCP bindings) also consume weighted credits
+@@ -202,6 +202,21 @@ routing:
+   # In Home mode, compatible Home versions charge retained WS turns from usage after completion;
+   # CPA preserves the retained credential and concurrency slot instead of redispatching each turn.
    # For OAuth/file credentials, add a top-level numeric "weight" field to the auth JSON.
 +  # soonest-reset (alias reset-first) spends the credential whose weekly usage window resets
 +  # soonest, so subscription quota that would expire unused is consumed first. It ranks each
@@ -78,13 +82,13 @@ index 5ad9b0effde..5b1c1385566 100644
 +  # providers). Ties go to the first credential by ID, as fill-first. Snapshots are kept in
 +  # memory only, so ranks are relearned after a restart. Not applied in CLIProxyAPIHome mode.
    # Enable universal session-sticky routing for all clients.
-   # Explicit Claude Code, Codex, OpenCode, and pi session headers are preferred,
-   # followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
+   # Explicit Claude Code, Codex, OpenCode, pi, and generic (X-Session-ID) session headers
+   # are preferred, followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
 diff --git a/internal/config/config_types.go b/internal/config/config_types.go
-index 73dacc46390..50784821b4c 100644
+index 3fe7f756..7f886216 100644
 --- a/internal/config/config_types.go
 +++ b/internal/config/config_types.go
-@@ -456,7 +456,8 @@ type QuotaExceeded struct {
+@@ -685,7 +685,8 @@ type QuotaExceeded struct {
  // RoutingConfig configures how credentials are selected for requests.
  type RoutingConfig struct {
  	// Strategy selects the credential selection strategy.
@@ -95,24 +99,24 @@ index 73dacc46390..50784821b4c 100644
  
  	// SessionAffinity enables universal session-sticky routing for all clients.
 diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
-index ddd4066dcaf..7b8d9777b84 100644
+index 9e45f680..e6e0af12 100644
 --- a/sdk/cliproxy/auth/conductor_execution.go
 +++ b/sdk/cliproxy/auth/conductor_execution.go
-@@ -728,7 +728,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
+@@ -2062,7 +2062,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
  			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
  			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
  		}
--		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 +		// Token counts never observe quota headers, so they must not spend a soonest-reset probe.
-+		auth, executor, provider, errPick := m.pickNextMixed(withoutSoonestResetProbe(ctx), providers, routeModel, pickOpts, tried)
- 		if errPick != nil {
- 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
- 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
++		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(withoutSoonestResetProbe(ctx), providers, routeModel, pickOpts, tried)
+ 		if errPick == nil {
+ 			updateInFlightScopeProvider(ctx, provider)
+ 		}
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
-index da88273b5f1..309cd4f96ff 100644
+index 44235ae7..38aa1398 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -73,7 +73,7 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
+@@ -98,7 +98,7 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
  
  func isBuiltInSelector(selector Selector) bool {
  	switch selector.(type) {
@@ -121,25 +125,25 @@ index da88273b5f1..309cd4f96ff 100644
  		return true
  	default:
  		return false
-@@ -1925,6 +1925,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
- 	if !handled {
- 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
- 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+@@ -2725,6 +2725,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+ 		if accountingAuths != nil {
+ 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
+ 		}
 +		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, selectorAuths)
  		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
  		if errPick != nil {
- 			if isBuiltInSelector(selector) {
-@@ -1955,7 +1956,8 @@ func (m *Manager) SelectAuth(ctx context.Context, provider, model string, opts c
+ 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
+@@ -2768,7 +2769,8 @@ func (m *Manager) SelectAuthExcluding(ctx context.Context, provider, model strin
  	if m != nil && m.HomeEnabled() {
  		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
  	}
--	selected, _, errPick := m.pickNextLegacy(ctx, provider, model, opts, nil)
+-	selected, _, errPick := m.pickNextLegacy(ctx, provider, model, opts, tried)
 +	// SelectAuth callers do not report results, so their picks must not spend probes.
-+	selected, _, errPick := m.pickNextLegacy(withoutSoonestResetProbe(ctx), provider, model, opts, nil)
++	selected, _, errPick := m.pickNextLegacy(withoutSoonestResetProbe(ctx), provider, model, opts, tried)
  	if errPick != nil {
  		return nil, unwrapExecutionBoundaryError(errPick)
  	}
-@@ -1976,7 +1978,8 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
+@@ -2797,7 +2799,8 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
  		return nil, &Error{Code: "invalid_auth_kind", Message: "required auth kind is invalid", HTTPStatus: http.StatusBadRequest}
  	}
  
@@ -149,7 +153,7 @@ index da88273b5f1..309cd4f96ff 100644
  	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
  	if errPick != nil {
  		return nil, unwrapExecutionBoundaryError(errPick)
-@@ -2002,7 +2005,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider,
+@@ -2823,7 +2826,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider,
  	if ctx == nil {
  		ctx = context.Background()
  	}
@@ -158,19 +162,19 @@ index da88273b5f1..309cd4f96ff 100644
  	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
  	if errPick != nil {
  		return nil, unwrapExecutionBoundaryError(errPick)
-@@ -2274,6 +2277,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
- 	if !handled {
- 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
- 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+@@ -3259,6 +3262,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
+ 			}
+ 		}
 +		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, selectorAuths)
  		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
  		if errPick != nil {
- 			if isBuiltInSelector(selector) {
+ 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
 diff --git a/sdk/cliproxy/auth/conductor_selection_cooldown_test.go b/sdk/cliproxy/auth/conductor_selection_cooldown_test.go
-index 95217a98704..287d804dc83 100644
+index a63dcda4..5295f3dd 100644
 --- a/sdk/cliproxy/auth/conductor_selection_cooldown_test.go
 +++ b/sdk/cliproxy/auth/conductor_selection_cooldown_test.go
-@@ -33,6 +33,7 @@ func TestBuiltInSelectorCooldownErrorPreservesRouteModel(t *testing.T) {
+@@ -36,6 +36,7 @@ func TestBuiltInSelectorCooldownErrorPreservesRouteModel(t *testing.T) {
  		"round-robin":          &RoundRobinSelector{},
  		"weighted-round-robin": &WeightedRoundRobinSelector{},
  		"fill-first":           &FillFirstSelector{},
@@ -179,7 +183,7 @@ index 95217a98704..287d804dc83 100644
  	for name, selector := range selectors {
  		t.Run(name, func(t *testing.T) {
 diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
-index 752a52d7d57..7b6cb0d9f65 100644
+index 1eaedbdd..1293daac 100644
 --- a/sdk/cliproxy/auth/scheduler.go
 +++ b/sdk/cliproxy/auth/scheduler.go
 @@ -22,6 +22,7 @@ const (
@@ -190,7 +194,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  )
  
  // scheduledState describes how an auth currently participates in a model shard.
-@@ -57,6 +58,8 @@ type providerScheduler struct {
+@@ -58,6 +59,8 @@ type providerScheduler struct {
  	providerKey string
  	auths       map[string]*scheduledAuthMeta
  	modelShards map[string]*modelScheduler
@@ -199,7 +203,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  }
  
  // scheduledAuthMeta stores the immutable scheduling fields derived from an auth snapshot.
-@@ -68,10 +71,14 @@ type scheduledAuthMeta struct {
+@@ -69,10 +72,14 @@ type scheduledAuthMeta struct {
  	websocketEnabled  bool
  	supportedModelSet map[string]struct{}
  	registryEpoch     uint64
@@ -214,7 +218,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	modelKey        string
  	entries         map[string]*scheduledAuth
  	priorityOrder   []int
-@@ -170,6 +177,8 @@ func selectorStrategy(selector Selector) schedulerStrategy {
+@@ -175,6 +182,8 @@ func selectorStrategy(selector Selector) schedulerStrategy {
  		return schedulerStrategyFillFirst
  	case *WeightedRoundRobinSelector:
  		return schedulerStrategyWeightedRoundRobin
@@ -223,9 +227,9 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	case nil, *RoundRobinSelector:
  		return schedulerStrategyRoundRobin
  	default:
-@@ -423,6 +432,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
+@@ -524,6 +533,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
+ 		return s.pickWeightedPoolLocked(route, priority, transportClass, entries, accountingPredicate, pinnedAuthID, nonWebsocketOnly)
  	}
- 	predicate := scheduledAuthPredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
  	if picked := shard.pickReadyLocked(preferWebsocket, strategy, predicate); picked != nil {
 +		if strategy == schedulerStrategySoonestReset && soonestResetProbeAllowed(ctx) {
 +			shard.recordSoonestResetProbeLocked(picked, time.Now())
@@ -233,9 +237,9 @@ index 752a52d7d57..7b6cb0d9f65 100644
  		return picked, nil
  	}
  	return nil, shard.unavailableErrorLocked(provider, model, predicate)
-@@ -484,6 +496,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+@@ -585,6 +597,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
  		shard := providerState.ensureModelLocked(modelKey, time.Now())
- 		predicate := scheduledAuthPredicate(eligibility, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
+ 		predicate := scheduledAuthPredicate(eligibility, model, tried, pinnedAuthID, strategy == schedulerStrategyWeightedRoundRobin)
  		if picked := shard.pickReadyLocked(false, strategy, predicate); picked != nil {
 +			if strategy == schedulerStrategySoonestReset && soonestResetProbeAllowed(ctx) {
 +				shard.recordSoonestResetProbeLocked(picked, time.Now())
@@ -243,7 +247,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  			return picked, providerKey, nil
  		}
  		return nil, "", shard.unavailableErrorLocked("mixed", model, predicate)
-@@ -531,6 +546,40 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+@@ -648,6 +663,40 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
  		return nil, "", s.mixedUnavailableErrorLocked(normalized, model, predicate)
  	}
  
@@ -284,7 +288,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	cursorKey := strings.Join(normalized, ",") + ":" + modelKey
  	if strategy == schedulerStrategyWeightedRoundRobin {
  		entries := make([]*scheduledAuth, 0)
-@@ -840,6 +889,9 @@ func (s *authScheduler) upsertAuthRebuildLocked(auth *Auth, existingMetas map[st
+@@ -973,6 +1022,9 @@ func (s *authScheduler) upsertAuthRebuildLocked(auth *Auth, existingMetas map[st
  	providerState := s.ensureProviderLocked(providerKey)
  	regEpoch := registry.GetGlobalRegistry().ClientRegistrationEpoch(authID)
  	meta := buildScheduledAuthMetaWithModelSet(authToSchedule, supportedModelSetForAuth(authToSchedule.ID), regEpoch)
@@ -294,7 +298,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	s.authProviders[authID] = providerKey
  	providerState.upsertAuthForModelsLocked(meta, nil, true, now)
  }
-@@ -1059,6 +1111,7 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
+@@ -1199,6 +1251,7 @@ func buildScheduledAuthMetaWithModelSet(auth *Auth, modelSet map[string]struct{}
  		websocketEnabled:  authWebsocketsEnabled(auth),
  		supportedModelSet: modelSet,
  		registryEpoch:     regEpoch,
@@ -302,7 +306,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	}
  }
  
-@@ -1096,6 +1149,9 @@ func (p *providerScheduler) upsertAuthForModelsLocked(meta *scheduledAuthMeta, t
+@@ -1236,6 +1289,9 @@ func (p *providerScheduler) upsertAuthForModelsLocked(meta *scheduledAuthMeta, t
  	if p == nil || meta == nil || meta.auth == nil {
  		return
  	}
@@ -312,7 +316,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	p.auths[meta.auth.ID] = meta
  	if credentialScoped || len(targetModels) == 0 {
  		for modelKey, shard := range p.modelShards {
-@@ -1172,6 +1228,7 @@ func (p *providerScheduler) ensureModelLocked(modelKey string, now time.Time) *m
+@@ -1312,6 +1368,7 @@ func (p *providerScheduler) ensureModelLocked(modelKey string, now time.Time) *m
  		return shard
  	}
  	shard := &modelScheduler{
@@ -320,7 +324,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  		modelKey:        modelKey,
  		entries:         make(map[string]*scheduledAuth),
  		readyByPriority: make(map[int]*readyBucket),
-@@ -1384,6 +1441,8 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
+@@ -1524,6 +1581,8 @@ func (m *modelScheduler) pickReadyAtPriorityLocked(preferWebsocket bool, priorit
  		picked = view.pickFirst(predicate)
  	case schedulerStrategyWeightedRoundRobin:
  		picked = view.pickWeighted(predicate)
@@ -329,7 +333,7 @@ index 752a52d7d57..7b6cb0d9f65 100644
  	default:
  		picked = view.pickRoundRobin(predicate)
  	}
-@@ -1685,6 +1744,84 @@ func scheduledSuccessorIndex(entries []*scheduledAuth, lastID string) int {
+@@ -1868,6 +1927,84 @@ func scheduledSuccessorIndex(entries []*scheduledAuth, lastID string) int {
  	return index
  }
  
@@ -415,10 +419,10 @@ index 752a52d7d57..7b6cb0d9f65 100644
  func (v *readyView) pickWeighted(predicate func(*scheduledAuth) bool) *scheduledAuth {
  	if v == nil || len(v.flat) == 0 {
 diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
-index fc7805413a6..aabb68d681a 100644
+index f7fefd0f..960b70ce 100644
 --- a/sdk/cliproxy/auth/selector.go
 +++ b/sdk/cliproxy/auth/selector.go
-@@ -71,6 +71,19 @@ func weightedSelectorStateModel(ctx context.Context, availabilityModel string) s
+@@ -96,6 +96,19 @@ func weightedSelectorStateModel(ctx context.Context, availabilityModel string) s
  // rolling-window subscription caps (e.g. chat message limits).
  type FillFirstSelector struct{}
  
@@ -438,8 +442,8 @@ index fc7805413a6..aabb68d681a 100644
  type blockReason int
  
  const (
-@@ -820,6 +833,20 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
- 	return available[0], nil
+@@ -1257,6 +1270,20 @@ func IsAuthAvailableForModel(auth *Auth, model string, now time.Time) bool {
+ 	return !blocked
  }
  
 +// Pick selects the available auth whose weekly usage window resets soonest.
@@ -457,11 +461,11 @@ index fc7805413a6..aabb68d681a 100644
 +}
 +
  func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
- 	if auth == nil {
- 		return true, blockReasonOther, time.Time{}
+ 	return isAuthBlockedForModelForRequest(nil, auth, model, now)
+ }
 diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
 new file mode 100644
-index 00000000000..77e23b70520
+index 00000000..77e23b70
 --- /dev/null
 +++ b/sdk/cliproxy/auth/soonest_reset.go
 @@ -0,0 +1,487 @@
@@ -954,7 +958,7 @@ index 00000000000..77e23b70520
 +}
 diff --git a/sdk/cliproxy/auth/soonest_reset_test.go b/sdk/cliproxy/auth/soonest_reset_test.go
 new file mode 100644
-index 00000000000..597bc0a42c1
+index 00000000..597bc0a4
 --- /dev/null
 +++ b/sdk/cliproxy/auth/soonest_reset_test.go
 @@ -0,0 +1,1259 @@
@@ -2218,10 +2222,10 @@ index 00000000000..597bc0a42c1
 +	}
 +}
 diff --git a/sdk/cliproxy/service_config.go b/sdk/cliproxy/service_config.go
-index 890af119e08..a0c3e321048 100644
+index 572dec49..d46a1df8 100644
 --- a/sdk/cliproxy/service_config.go
 +++ b/sdk/cliproxy/service_config.go
-@@ -78,6 +78,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
+@@ -94,6 +94,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
  		state.strategy = "weighted-round-robin"
  	case "fill-first", "fillfirst", "ff":
  		state.strategy = "fill-first"
@@ -2230,8 +2234,8 @@ index 890af119e08..a0c3e321048 100644
  	}
  	state.sessionAffinity = cfg.Routing.SessionAffinity
  	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
-@@ -104,6 +106,8 @@ func newRoutingSelector(state routingRuntimeState) coreauth.Selector {
- 		selector = &coreauth.WeightedRoundRobinSelector{}
+@@ -134,6 +136,8 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
+ 		}
  	case "fill-first":
  		selector = &coreauth.FillFirstSelector{}
 +	case "soonest-reset":
@@ -2240,7 +2244,7 @@ index 890af119e08..a0c3e321048 100644
  		selector = &coreauth.RoundRobinSelector{}
  	}
 diff --git a/sdk/cliproxy/service_config_weight_test.go b/sdk/cliproxy/service_config_weight_test.go
-index 497a2e78242..11e337536ff 100644
+index 497a2e78..11e33753 100644
 --- a/sdk/cliproxy/service_config_weight_test.go
 +++ b/sdk/cliproxy/service_config_weight_test.go
 @@ -21,6 +21,30 @@ func TestWeightedRoundRobinRoutingSelector(t *testing.T) {
