@@ -167,10 +167,26 @@
 
   hardware.nvidia-container-toolkit.enable = true;
 
+  # /tmp is tmpfs: agent test loops (sqlite state stores) live in RAM
+  # instead of hammering btrfs CoW. cold pages swap out to zram like any
+  # other memory. cap is an accounting limit, not a reservation.
+  boot.tmp.useTmpfs = true;
+  boot.tmp.tmpfsSize = "48G"; # big headroom; over RAM+zram it spills to the swapfile
+
   zramSwap = {
     enable = true;
     memoryPercent = 25; # ~15G of 60G, holds ~40G+ after ~3:1 compression
   };
+
+  # disk swap backstop: only used once zram (prio 5) is full.
+  # the swapfile itself is pre-created manually (btrfs needs NOCOW + a
+  # dedicated subvol), see the setup notes in this file's git history.
+  swapDevices = [
+    {
+      device = "/swap/swapfile";
+      priority = 1; # below zram's 5, so it's spill-only
+    }
+  ];
   services.earlyoom = {
     enable = true;
     freeMemThreshold = 5; # % free RAM before earlyoom starts killing

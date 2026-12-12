@@ -1,5 +1,25 @@
 {
   "nodes": {
+    "agents": {
+      "inputs": {
+        "nixpkgs": [
+          "pkgsunstable"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797204409,
+        "narHash": "sha256-rl2d5SJPIli9VO/BA6GVN89zKbzR4ochZr7oWjLQhxc=",
+        "owner": "rgodha24",
+        "repo": "agents.nix",
+        "rev": "84a1276be0e78960f5d6b88e724aba35f49c2d9e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "rgodha24",
+        "repo": "agents.nix",
+        "type": "github"
+      }
+    },
     "bdwgc": {
       "flake": false,
       "locked": {
@@ -27,7 +47,7 @@
           "pi",
           "nixpkgs"
         ],
-        "systems": "systems_5",
+        "systems": "systems_3",
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
@@ -74,48 +94,6 @@
         "owner": "nix-community",
         "ref": "2.1.0",
         "repo": "bun2nix",
-        "type": "github"
-      }
-    },
-    "claude-code-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "pkgsunstable"
-        ],
-        "systems": "systems"
-      },
-      "locked": {
-        "lastModified": 1797019289,
-        "narHash": "sha256-0mSgWK7rosatQQUz+OcnRHe6BK6+/gGQeSYIIYCSoXk=",
-        "owner": "sadjow",
-        "repo": "claude-code-nix",
-        "rev": "7039c3c613906767af5b0cefcb6509451ee4d3f4",
-        "type": "github"
-      },
-      "original": {
-        "owner": "sadjow",
-        "repo": "claude-code-nix",
-        "type": "github"
-      }
-    },
-    "codex-cli-nix": {
-      "inputs": {
-        "flake-utils": "flake-utils",
-        "nixpkgs": [
-          "pkgsunstable"
-        ]
-      },
-      "locked": {
-        "lastModified": 1796998326,
-        "narHash": "sha256-rAo0/N9ERq/LYyUlGbeDF4N5XItUdon9EDjTk4XFvu4=",
-        "owner": "sadjow",
-        "repo": "codex-cli-nix",
-        "rev": "adf82af1a0a6c3764a9bb902e2676858bcc98020",
-        "type": "github"
-      },
-      "original": {
-        "owner": "sadjow",
-        "repo": "codex-cli-nix",
         "type": "github"
       }
     },
@@ -278,25 +256,7 @@
     },
     "flake-utils": {
       "inputs": {
-        "systems": "systems_2"
-      },
-      "locked": {
-        "lastModified": 1794427683,
-        "narHash": "sha256-o7ey9gEilsxaifqJWnBDlYSKbNWYQYtKwDyXeZU2kaU=",
-        "owner": "numtide",
-        "repo": "flake-utils",
-        "rev": "cd489559845d81f673a12885576016c65cbe9363",
-        "type": "github"
-      },
-      "original": {
-        "owner": "numtide",
-        "repo": "flake-utils",
-        "type": "github"
-      }
-    },
-    "flake-utils_2": {
-      "inputs": {
-        "systems": "systems_3"
+        "systems": "systems"
       },
       "locked": {
         "lastModified": 1731533236,
@@ -312,9 +272,9 @@
         "type": "github"
       }
     },
-    "flake-utils_3": {
+    "flake-utils_2": {
       "inputs": {
-        "systems": "systems_4"
+        "systems": "systems_2"
       },
       "locked": {
         "lastModified": 1731533236,
@@ -332,7 +292,7 @@
     },
     "ghfs": {
       "inputs": {
-        "flake-utils": "flake-utils_2",
+        "flake-utils": "flake-utils",
         "nixpkgs": [
           "pkgsunstable"
         ],
@@ -434,7 +394,7 @@
     "lumen": {
       "inputs": {
         "fenix": "fenix_2",
-        "flake-utils": "flake-utils_3",
+        "flake-utils": "flake-utils_2",
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
@@ -641,8 +601,7 @@
     },
     "root": {
       "inputs": {
-        "claude-code-nix": "claude-code-nix",
-        "codex-cli-nix": "codex-cli-nix",
+        "agents": "agents",
         "determinate": "determinate",
         "fenix": "fenix",
         "ghfs": "ghfs",
@@ -652,8 +611,7 @@
         "nixpkgs": "nixpkgs_3",
         "pi": "pi",
         "pkgs-neovim": "pkgs-neovim",
-        "pkgsunstable": "pkgsunstable",
-        "t3code": "t3code"
+        "pkgsunstable": "pkgsunstable"
       }
     },
     "rust-analyzer-src": {
@@ -734,11 +692,11 @@
     },
     "systems": {
       "locked": {
-        "lastModified": 1791244623,
-        "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
         "owner": "nix-systems",
         "repo": "default",
-        "rev": "d36eeed142f88b5a636f2e3856a53c61654cf29b",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
         "type": "github"
       },
       "original": {
@@ -749,11 +707,11 @@
     },
     "systems_2": {
       "locked": {
-        "lastModified": 1791244623,
-        "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
+        "lastModified": 1681028828,
+        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
         "owner": "nix-systems",
         "repo": "default",
-        "rev": "d36eeed142f88b5a636f2e3856a53c61654cf29b",
+        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
         "type": "github"
       },
       "original": {
@@ -775,48 +733,6 @@
         "owner": "nix-systems",
         "repo": "default",
         "type": "github"
-      }
-    },
-    "systems_4": {
-      "locked": {
-        "lastModified": 1681028828,
-        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
-        "owner": "nix-systems",
-        "repo": "default",
-        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nix-systems",
-        "repo": "default",
-        "type": "github"
-      }
-    },
-    "systems_5": {
-      "locked": {
-        "lastModified": 1681028828,
-        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
-        "owner": "nix-systems",
-        "repo": "default",
-        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nix-systems",
-        "repo": "default",
-        "type": "github"
-      }
-    },
-    "t3code": {
-      "flake": false,
-      "locked": {
-        "narHash": "sha256-RV3m7XKuKcphgTU+gcfaIjHmC6/eRh/HU+7pyNNio+o=",
-        "type": "file",
-        "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.12-nightly.20261124.5209/t3-0.1.12-nightly.20261124.5209-linux-x64.tar.gz"
-      },
-      "original": {
-        "type": "file",
-        "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.12-nightly.20261124.5209/t3-0.1.12-nightly.20261124.5209-linux-x64.tar.gz"
       }
     },
     "treefmt-nix": {

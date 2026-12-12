@@ -1,0 +1,77 @@
+--- a/sdk/cliproxy/auth/soonest_reset.go
++++ b/sdk/cliproxy/auth/soonest_reset.go
+@@ -62,0 +63 @@
++	fiveReset time.Time
+@@ -83,0 +85 @@
++	fiveReset time.Time
+@@ -101 +103,2 @@
+-	if provider == "codex" && !observedAt.IsZero() && soonestResetSubscription(provider, auth) {
++	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
++	if provider == "codex" && !observedAt.IsZero() && facts.subscription {
+@@ -116,0 +120 @@
++				facts.fiveReset = window.reset
+@@ -122 +125,0 @@
+-	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
+@@ -164,0 +168,6 @@
++	if f.fiveReset.After(now) {
++		rank.fiveReset = f.fiveReset
++	} else if !f.fiveReset.IsZero() && !probePending {
++		rank.class = soonestResetClassProbe
++		return rank
++	}
+@@ -271,0 +281,8 @@
++	}
++	if r.class != soonestResetClassProbe && other.class != soonestResetClassProbe {
++		if r.fiveReset.IsZero() != other.fiveReset.IsZero() {
++			return !r.fiveReset.IsZero()
++		}
++		if !r.fiveReset.Equal(other.fiveReset) {
++			return r.fiveReset.Before(other.fiveReset)
++		}
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_five_hour_test.go
+@@ -0,0 +1,44 @@
++package auth
++
++import (
++	"testing"
++	"time"
++)
++
++func TestCodexFiveHourPriority(t *testing.T) {
++	now := time.Unix(1800000000, 0)
++	facts := func(short time.Duration, usage, weekly string) soonestResetFacts {
++		signals := map[string]string{}
++		if short > 0 {
++			signals["X-Codex-Primary-Window-Minutes"] = "300"
++			signals["X-Codex-Primary-Reset-At"] = epochSignal(now.Add(short))
++			signals["X-Codex-Primary-Used-Percent"] = usage
++		}
++		if weekly != "" {
++			signals["X-Codex-Secondary-Window-Minutes"] = "10080"
++			signals["X-Codex-Secondary-Reset-At"] = epochSignal(now.Add(48*time.Hour + short))
++			signals["X-Codex-Secondary-Used-Percent"] = weekly
++		}
++		return soonestResetFactsFor(codexSubscription("seat", now, signals))
++	}
++	weekly := facts(0, "", "20").rank(now, false)
++	dual := facts(time.Hour, "90", "20")
++	for _, test := range []struct {
++		name          string
++		first, second soonestResetRank
++	}{
++		{"short before weekly", dual.rank(now, false), weekly},
++		{"short only", facts(time.Hour, "20", "").rank(now, false), weekly},
++		{"earlier short reset", dual.rank(now, false), facts(2*time.Hour, "10", "").rank(now, false)},
++		{"exhausted", weekly, facts(time.Hour, "100", "20").rank(now, false)},
++		{"reserve", weekly, facts(time.Hour, "20", "98").rank(now, false)},
++		{"probe", facts(0, "", "").rank(now, false), dual.rank(now, false)},
++	} {
++		if !test.first.less(test.second) || test.second.less(test.first) {
++			t.Errorf("%s: expected %+v before %+v", test.name, test.first, test.second)
++		}
++	}
++	if dual.rank(now.Add(time.Hour), false).class != soonestResetClassProbe || dual.rank(now.Add(time.Hour), true).class == soonestResetClassProbe {
++		t.Fatal("rolled five-hour window should trigger one probe")
++	}
++}

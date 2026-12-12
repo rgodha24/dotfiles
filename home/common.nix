@@ -6,14 +6,13 @@
   ghfs,
   system,
   lumen,
-  claude-code-nix,
-  codex-cli-nix,
+  agents,
   neovim-pin,
   herdr,
   pi,
   ...
 }: let
-  claudeCodePkg = claude-code-nix.packages.${system}.default;
+  claudeCodePkg = agents.packages.${system}.claude-code;
   # built-in general-purpose subagent, re-extracted from the claude-code binary
   # on every claude-code bump, with a lower autoCompactWindow added
   claudeGeneralPurposeAgent =
@@ -173,6 +172,7 @@ in {
   imports = [pi.homeModules.default ./cliproxyapi-client.nix];
   programs.pi.coding-agent = {
     enable = true;
+    package = agents.packages.${system}.pi;
     settings = {
       defaultProvider = "cliproxy-go";
       defaultModel = "glm-5.3";
@@ -238,6 +238,7 @@ in {
       zoxide
       jq
       gnupg
+      unstable.bitwarden-cli
       fzf
       ffmpeg_7
       yt-dlp
@@ -268,8 +269,8 @@ in {
       unstable.code-cursor
       # unstable.zed
 
-      unstable.opencode
-      codex-cli-nix.packages.${system}.default
+      agents.packages.${system}.opencode
+      agents.packages.${system}.codex
       claudeCodePkg
       herdr.packages.${system}.default
 

@@ -1,0 +1,202 @@
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -112,4 +112,5 @@
+-	decisions        bool
+-	requiredKind     string
+-	credentialPolicy string
+-	disallowFreeAuth bool
++	blockCodexFallback bool
++	decisions          bool
++	requiredKind       string
++	credentialPolicy   string
++	disallowFreeAuth   bool
+@@ -146,0 +148,3 @@
++	if e.blockCodexFallback && auth.Provider == "codex" && auth.AuthKind() == AuthKindAPIKey {
++		return false
++	}
+@@ -2589,0 +2594 @@
++	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
+@@ -3104,0 +3110 @@
++	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
+--- a/sdk/cliproxy/auth/scheduler.go
++++ b/sdk/cliproxy/auth/scheduler.go
+@@ -494,0 +495,3 @@
++	if strategy == schedulerStrategySoonestReset && providerKey == "codex" {
++		eligibility.blockCodexFallback = !codexFallbackAllowed(providerState.auths, time.Now())
++	}
+@@ -586,0 +590,3 @@
++	}
++	if codex := s.providers["codex"]; strategy == schedulerStrategySoonestReset && codex != nil {
++		eligibility.blockCodexFallback = !codexFallbackAllowed(codex.auths, time.Now())
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_fallback.go
+@@ -0,0 +1,53 @@
++package auth
++
++import (
++	"strings"
++	"time"
++)
++
++func codexFallbackAllowed[Entry *Auth | *scheduledAuthMeta](pool map[string]Entry, now time.Time) bool {
++	found := false
++	for _, entry := range pool {
++		var account *Auth
++		switch value := any(entry).(type) {
++		case *Auth:
++			account = value
++		case *scheduledAuthMeta:
++			account = value.auth
++		}
++		if isAuthDisabled(account) || account.Provider != "codex" || account.AuthKind() == AuthKindAPIKey || codexSignedOut(account) {
++			continue
++		}
++		found = true
++		if !codexAtLimit(account, now) {
++			return false
++		}
++	}
++	return found
++}
++
++func codexAtLimit(account *Auth, now time.Time) bool {
++	weekly, hasWeekly, shorter := codexQuotaWindows(account.Quota)
++	if hasWeekly && weekly.hasUsed && weekly.reset.After(now) {
++		facts := soonestResetFacts{weeklyReset: weekly.reset, weeklyUsed: weekly.used, hasWeeklyUsed: true, reserveFraction: soonestResetReserveFractionFor(account)}
++		if facts.reserveTier(now) != soonestResetTierUsable {
++			return true
++		}
++	}
++	for _, window := range shorter {
++		if window.length == 5*time.Hour && window.usedUp && window.reset.After(now) {
++			return true
++		}
++	}
++	return false
++}
++
++// codexSignedOut reports a subscription whose login was rejected with no refresh
++// or retry pending; it cannot serve traffic until it is signed in again.
++func codexSignedOut(account *Auth) bool {
++	if hasUnauthorizedAuthFailure(account) {
++		return true
++	}
++	return account.Unavailable && account.Status == StatusError && account.NextRetryAfter.IsZero() &&
++		account.NextRefreshAfter.IsZero() && strings.Contains(strings.ToLower(account.StatusMessage), "unauthorized")
++}
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_fallback_test.go
+@@ -0,0 +1,113 @@
++package auth
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func TestCodexFallbackLimits(t *testing.T) {
++	now := time.Now()
++	for _, test := range []struct {
++		name, minutes, used string
++		reset               time.Duration
++		allowed             bool
++	}{
++		{"five hours", "300", "100", time.Hour, true},
++		{"weekly", "10080", "100", time.Hour, true},
++		{"reserve", "10080", "98", 24 * time.Hour, true},
++		{"released reserve", "10080", "98", time.Hour, false},
++		{"partial", "10080", "34", time.Hour, false},
++		{"expired", "300", "100", -time.Minute, false},
++		{"unknown", "", "", time.Hour, false},
++		{"short throttle", "1", "100", time.Minute, false},
++	} {
++		account := codexSubscription("seat", now, map[string]string{
++			"X-Codex-Primary-Window-Minutes": test.minutes,
++			"X-Codex-Primary-Used-Percent":   test.used,
++			"X-Codex-Primary-Reset-At":       epochSignal(now.Add(test.reset)),
++		})
++		if codexAtLimit(account, now) != test.allowed {
++			t.Error(test.name)
++		}
++	}
++	if codexFallbackAllowed(map[string]*Auth{}, now) {
++		t.Fatal("empty pool allowed paid traffic")
++	}
++}
++
++func TestCodexFallbackAfter503(t *testing.T) {
++	for _, affinity := range []bool{false, true} {
++		for _, limited := range []bool{false, true} {
++			var selector Selector = &SoonestResetSelector{}
++			if affinity {
++				sticky := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: selector, TTL: time.Hour})
++				t.Cleanup(sticky.Stop)
++				selector = sticky
++			}
++			manager := NewManager(nil, selector, nil)
++			manager.RegisterExecutor(&quotaAttemptIsolationExecutor{})
++			ctx := context.Background()
++			now := time.Now()
++			used := "34"
++			if limited {
++				used = "100"
++			}
++			model := "codex-fallback-model"
++			registerSoonestResetModels(t, "codex", []string{"business", "personal", "paid"}, model)
++			for _, account := range []*Auth{
++				codexSubscription("business", now, map[string]string{"X-Codex-Primary-Window-Minutes": "300", "X-Codex-Primary-Used-Percent": "100", "X-Codex-Primary-Reset-At": epochSignal(now.Add(time.Hour))}),
++				codexSubscription("personal", now, map[string]string{"X-Codex-Primary-Window-Minutes": "10080", "X-Codex-Primary-Used-Percent": used, "X-Codex-Primary-Reset-At": epochSignal(now.Add(48 * time.Hour))}),
++				{ID: "paid", Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey, "priority": "-10"}},
++			} {
++				if _, err := manager.Register(ctx, account); err != nil {
++					t.Fatal(err)
++				}
++			}
++			for _, id := range []string{"business", "personal"} {
++				status := 429
++				if id == "personal" && !limited {
++					status = 503
++				}
++				manager.MarkResult(ctx, Result{AuthID: id, Provider: "codex", Model: model, Error: &Error{HTTPStatus: status, Message: "upstream failure"}})
++			}
++			for _, tried := range []map[string]struct{}{nil, {"personal": {}, "business": {}}} {
++				picked, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, cliproxyexecutor.Options{}, tried)
++				if (picked != nil && picked.ID == "paid") != limited {
++					t.Fatalf("affinity=%t limited=%t tried=%v picked=%v err=%v", affinity, limited, tried, picked, err)
++				}
++			}
++		}
++	}
++}
++
++func TestCodexFallbackSkipsSignedOut(t *testing.T) {
++	now := time.Now()
++	limited := codexSubscription("limited", now, map[string]string{
++		"X-Codex-Primary-Window-Minutes": "10080",
++		"X-Codex-Primary-Used-Percent":   "100",
++		"X-Codex-Primary-Reset-At":       epochSignal(now.Add(time.Hour)),
++	})
++	signedOut := codexSubscription("signed-out", now, map[string]string{
++		"X-Codex-Primary-Window-Minutes": "10080",
++		"X-Codex-Primary-Used-Percent":   "49",
++		"X-Codex-Primary-Reset-At":       epochSignal(now.Add(time.Hour)),
++	})
++	pool := map[string]*Auth{"limited": limited, "signed-out": signedOut}
++	if codexFallbackAllowed(pool, now) {
++		t.Fatal("healthy subscription with quota allowed paid traffic")
++	}
++	signedOut.Unavailable, signedOut.Status, signedOut.StatusMessage = true, StatusError, "unauthorized"
++	if !codexFallbackAllowed(pool, now) {
++		t.Fatal("signed-out subscription blocked paid traffic")
++	}
++	signedOut.NextRetryAfter = now.Add(time.Minute)
++	if codexFallbackAllowed(pool, now) {
++		t.Fatal("subscription with pending retry allowed paid traffic")
++	}
++	if codexFallbackAllowed(map[string]*Auth{"signed-out": signedOut}, now) {
++		t.Fatal("pool with only a retrying subscription allowed paid traffic")
++	}
++}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pool view of the Claude subscription quota behind CLIProxyAPI.
+"""Claude and Codex subscription pools behind CLIProxyAPI.
 
-Polls each subscription's weekly usage every few minutes, keeps the snapshots, and serves a
+Polls Claude usage and reads Codex weekly observations from the proxy journal. Serves a
 chart of the pooled remaining quota. Time before the first snapshot is estimated from the proxy's
 journal (which account served each request), scaled so each account's current window lands on its
 real utilization.
@@ -43,7 +43,9 @@ THREAD_LIMIT = 15
 
 lock = threading.Lock()
 refresh_lock = threading.Lock()
-journal_cache = {"at": 0.0, "counts": {}, "threads": {}, "cursor": None}
+FALLBACK_NAMES = ("Gatech", "Gmail")
+journal_cache = {"at": 0.0, "counts": {}, "codex_counts": {}, "weekly": {}, "threads": {}, "cursor": None,
+                 "details": {}, "fallback_names": {}, "fallback_events": []}
 journal_lock = threading.Lock()
 
 
@@ -53,18 +55,20 @@ def parse_ts(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-def accounts():
-    """Claude subscription auth files the proxy can route to, keyed by email."""
+def accounts(provider="claude"):
     found = {}
-    for path in sorted(AUTH_DIR.glob("claude-*.json")):
+    for path in sorted(AUTH_DIR.glob(f"{provider}-*.json")):
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if data.get("type") != "claude" or data.get("disabled"):
+        if data.get("type") != provider or data.get("disabled"):
             continue
-        found[data["email"]] = {
-            "token": data.get("access_token"),
+        name = data["email"] if provider == "claude" else account_label(path.name)
+        found[name] = {
+            "token": data.get("access_token") if provider == "claude" else None,
+            "plan": (data.get("plan_type") or "").lower(),
+            "label": data.get("email") or name,
             "reserve": data.get("weekly_reserve_percent", 0),
         }
     return found
@@ -163,7 +167,7 @@ def read_journal():
         try:
             out = subprocess.run(
                 ["journalctl", "--user", "-u", JOURNAL_UNIT, *start, "--show-cursor",
-                 "--no-pager", "-o", "cat", "--grep", "selector.go.*session-affinity"],
+                 "--no-pager", "-o", "cat", "--grep", "selector.go.*session-affinity|^(codex-weekly|codex-detail|claude-fallback):"],
                 capture_output=True, text=True, timeout=120,
             ).stdout
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -180,6 +184,34 @@ def ingest(lines, cache):
         if line.startswith("-- cursor: "):
             cache["cursor"] = line[11:]
             continue
+        if line.startswith("claude-fallback:"):
+            match = re.fullmatch(r"claude-fallback: (\d{1,4}) (claude:apikey:\S+)", line)
+            if match and int(match[1]) < len(FALLBACK_NAMES):
+                cache["fallback_names"][match[2]] = FALLBACK_NAMES[int(match[1])]
+            continue
+        if line.startswith("codex-detail:"):
+            match = re.fullmatch(r"codex-detail: (\d{1,12}) (true|false) (-|unlimited|true|false|\d+(?:\.\d+)?) (\d{1,12}) (\d{1,3}\.\d{4}) (codex-\S+\.json)", line)
+            if match:
+                stamp, business, balance, reset, used, auth = match.groups()
+                detail = cache["details"].setdefault(account_label(auth), {})
+                ts = int(stamp)
+                if business == "true":
+                    detail["business"] = True
+                if balance != "-" and ts >= detail.get("credit_at", 0):
+                    detail.update(credit_at=ts, balance=balance)
+                if int(reset) > ts >= detail.get("five_at", 0):
+                    detail.update(five_at=ts, five_reset=int(reset), five_util=float(used))
+            continue
+        if line.startswith("codex-weekly:"):
+            match = re.fullmatch(r"codex-weekly: (\d{1,12}) (\d{1,12}) (\d{1,3}\.\d{4}) (codex-\S+\.json)", line)
+            if match:
+                stamp, reset, used, auth = match.groups()
+                name = account_label(auth)
+                ts = int(stamp)
+                key = (name, ts // STEP)
+                if ts >= cache["weekly"].get(key, {}).get("t", 0):
+                    cache["weekly"][key] = {"email": name, "t": ts, "reset": int(reset), "util": float(used)}
+            continue
         m = ROUTE_RE.match(line)
         if not m:
             continue
@@ -189,23 +221,30 @@ def ingest(lines, cache):
         if base is None:
             base = stamps[minute] = datetime.strptime(minute, "%Y-%m-%d %H:%M").astimezone().timestamp()
         ts = base + int(stamp[17:])
+        if auth.startswith(("claude:apikey:", "codex:apikey:")):
+            cache["fallback_events"].append((ts, auth))
         email = CLAUDE_AUTH_RE.match(auth)
-        if email:
+        if email or auth.startswith("codex-"):
             bucket = int(ts // STEP * STEP)
-            per = counts.setdefault(email.group(1), {})
+            target = counts if email else cache["codex_counts"]
+            per = target.setdefault(account_label(auth), {})
             per[bucket] = per.get(bucket, 0) + 1
         if session.endswith("...") and len(session.split(":", 1)[-1]) < 8:
             continue  # pre-patch logs keep 1 char of the id, which can't tell threads apart
-        account = account_label(auth)
+        account = cache["fallback_names"].get(auth, account_label(auth))
         t = threads.get(session)
         if t is None:
             t = threads[session] = {"id": session.rstrip("."), "first": ts, "n": 0, "moves": []}
         elif t["account"] != account:
             t["moves"].append({"t": ts, "from": t["account"], "to": account, "why": event})
-        t.update(last=ts, account=account, model=model)
+        provider = auth.split(":", 1)[0].split("-", 1)[0]
+        t.update(last=ts, account=account, model=model, provider=provider if provider in ("codex", "claude") else "other")
         t["n"] += 1
     floor = time.time() - (HISTORY_DAYS + 1) * 86400
-    for per in counts.values():
+    cache["fallback_events"] = [event for event in cache["fallback_events"] if event[0] >= floor]
+    for key in [key for key, row in cache["weekly"].items() if row["t"] < floor]:
+        del cache["weekly"][key]
+    for per in (*counts.values(), *cache["codex_counts"].values()):
         for b in [b for b in per if b < floor]:
             del per[b]
     floor = time.time() - THREAD_HOURS * 3600
@@ -215,21 +254,19 @@ def ingest(lines, cache):
 
 def account_label(auth):
     """Email for subscription auth files, "API key" for console keys, otherwise the raw id."""
+    if auth.startswith("codex:apikey:"):
+        return "OpenAI API"
     if ":apikey:" in auth:
         return "API key"
     m = re.match(r"^(?:claude-[0-9a-f]+-|codex-)?(.+?)\.json$", auth)
     return m.group(1) if m else auth
 
 
-def journal_counts():
-    read_journal()
-    return journal_cache["counts"]
-
-
-def recent_threads():
+def recent_threads(provider=None):
     read_journal()
     with journal_lock:
-        rows = sorted(journal_cache["threads"].values(), key=lambda t: -t["last"])
+        rows = sorted((row for row in journal_cache["threads"].values() if not provider or row["provider"] == provider),
+                      key=lambda row: -row["last"])
         return [dict(t, moves=list(t["moves"])) for t in rows[:THREAD_LIMIT]]
 
 
@@ -320,13 +357,51 @@ def build():
     now = time.time()
     since = now - HISTORY_DAYS * 86400
     grid = list(range(int(since // STEP * STEP), int(now), STEP)) + [now]
-    snaps = load_snapshots(since)
-    live = accounts()
+    read_journal()
+    with journal_lock:
+        details = {name: detail.copy() for name, detail in journal_cache["details"].items()}
+        fallback = {name: {"events": 0, "last": None} for name in (*FALLBACK_NAMES, "OpenAI API")}
+        for ts, auth in journal_cache["fallback_events"]:
+            if ts >= now - WEEK:
+                name = "OpenAI API" if auth.startswith("codex:apikey:") else journal_cache["fallback_names"].get(auth, "Unattributed")
+                entry = fallback.setdefault(name, {"events": 0, "last": None})
+                entry["events"] += 1
+                entry["last"] = max(ts, entry["last"] or 0)
+        weekly = sorted((row for row in journal_cache["weekly"].values() if row["t"] >= since), key=lambda row: row["t"])
+        counts = {key: {name: per.copy() for name, per in journal_cache[key].items()}
+                  for key in ("counts", "codex_counts")}
+    result = build_pool(now, grid, accounts(), load_snapshots(since), counts["counts"])
+    codex_fallback = fallback.pop("OpenAI API")
+    result["fallback"] = fallback
+    codex = accounts("codex")
+    result["codex"] = build_pool(now, grid, codex, weekly, counts["codex_counts"])
+    result["codex"]["fallback"] = {"OpenAI API": codex_fallback}
+    workspace = None
+    for card in result["codex"]["accounts"]:
+        detail = details.get(card["email"], {})
+        account = codex.get(card["email"], {})
+        plan = account.get("plan")
+        card["label"] = account.get("label", card["email"])
+        if plan in ("team", "business") or detail.get("business"):
+            card["group"] = "Business"
+        elif plan in ("free", "go", "plus", "pro", "prolite", "pro_lite"):
+            card["group"] = "Personal"
+        else:
+            card["group"] = "Other / unknown"
+        if card["group"] == "Business" and card["active"] and detail.get("credit_at", 0) >= since:
+            if not workspace or detail["credit_at"] > workspace["credit_at"]:
+                workspace = {key: detail[key] for key in ("balance", "credit_at")}
+        card["detail"] = detail
+    result["codex"]["workspace"] = workspace
+    return result
+
+
+def build_pool(now, grid, live, snaps, counts):
+    since = grid[0]
     by_email = {}
     for row in snaps:
         by_email.setdefault(row["email"], []).append(row)
     emails = sorted(set(live) | set(by_email))
-    counts = journal_counts()
 
     # the log estimate covers the time before each account's first snapshot, so that snapshot
     # anchors it: a later reset (scheduled or manual) must not leak back into the estimate
@@ -482,7 +557,8 @@ def refresh_forever():
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/threads"):
-            body = json.dumps({"now": time.time(), "threads": recent_threads()}).encode()
+            provider = self.path.partition("?provider=")[2]
+            body = json.dumps({"now": time.time(), "threads": recent_threads(provider)}).encode()
             zipped = False
             ctype = "application/json"
         elif self.path.startswith("/api/data"):

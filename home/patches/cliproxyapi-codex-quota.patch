@@ -1,0 +1,42 @@
+--- a/sdk/cliproxy/auth/soonest_reset.go
++++ b/sdk/cliproxy/auth/soonest_reset.go
+@@ -4 +4,2 @@
+-	"context"
++	"context"
++	"fmt"
+@@ -99 +100,22 @@
+-	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
++	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
++	if provider == "codex" && !observedAt.IsZero() && soonestResetSubscription(provider, auth) {
++		signals := auth.Quota.Signals
++		plan := strings.ToLower(signals["X-Codex-Plan-Type"])
++		business := plan == "team" || plan == "business"
++		balance := "-"
++		if unlimited, _ := strconv.ParseBool(signals["X-Codex-Credits-Unlimited"]); unlimited {
++			balance = "unlimited"
++		} else if amount, ok := quotaSignalNumber(signals, "X-Codex-Credits-Balance"); ok && amount >= 0 {
++			balance = strconv.FormatFloat(amount, 'f', -1, 64)
++		} else if available, err := strconv.ParseBool(signals["X-Codex-Credits-Has-Credits"]); err == nil {
++			balance = strconv.FormatBool(available)
++		}
++		var reset int64
++		var used float64
++		for _, window := range windows {
++			if window.length == 5*time.Hour && window.hasUsed && window.reset.After(observedAt) {
++				reset, used = window.reset.Unix(), window.used*100
++			}
++		}
++		fmt.Printf("codex-detail: %d %t %s %d %.4f %s\n", observedAt.Unix(), business, balance, reset, used, auth.ID)
++	}
+@@ -103 +125,4 @@
+-		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
++		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
++		if provider == "codex" && facts.subscription && weekly.hasUsed && !observedAt.IsZero() && weekly.reset.After(observedAt) {
++			fmt.Printf("codex-weekly: %d %d %.4f %s\n", observedAt.Unix(), weekly.reset.Unix(), weekly.used*100, auth.ID)
++		}
+--- a/internal/watcher/synthesizer/config.go
++++ b/internal/watcher/synthesizer/config.go
+@@ -217 +217,2 @@
+-		id, token := idGen.Next("claude:apikey", idParts...)
++		id, token := idGen.Next("claude:apikey", idParts...)
++		fmt.Printf("claude-fallback: %d %s\n", i, id)

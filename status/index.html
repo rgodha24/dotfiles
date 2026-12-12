@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Claude quota</title>
+<title>Claude &amp; Codex quota</title>
 <style>
   .viz-root {
     color-scheme: dark;
@@ -14,7 +14,7 @@
     --grid: #262624;
     --text-primary: #f0efec;
     --text-secondary: #c3c2b7;
-    --text-muted: #8b8a83;
+    --text-muted: #a09f99;
     --pool: #d95926;
     --series-1: #3987e5;
     --series-2: #199e70;
@@ -29,18 +29,36 @@
     font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     padding: 24px; font-variant-numeric: tabular-nums;
   }
-  .wrap { max-width: 1100px; margin: 0 auto; display: grid; gap: 16px; }
-  .panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 16px; padding: 22px 24px; }
-  .title { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 17px; }
-  .title .sub { color: var(--text-muted); font-weight: 400; }
-  .title svg { color: var(--pool); }
-  .hero { display: flex; align-items: baseline; gap: 10px; margin: 6px 0 2px; }
-  .hero .big { font-size: 56px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.05; }
-  .hero .of { color: var(--text-muted); font-size: 18px; }
-  .controls { margin-top: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .seg { display: inline-flex; background: var(--surface-2); border-radius: 8px; padding: 2px; }
-  .seg button { border: 0; background: none; color: var(--text-secondary); font: inherit; padding: 4px 12px; border-radius: 6px; cursor: pointer; }
-  .seg button[aria-pressed="true"] { background: var(--surface-1); color: var(--text-primary); box-shadow: 0 0 0 1px var(--border); }
+  .wrap { max-width: 1180px; margin: auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 20px; }
+  .panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 16px; padding: 22px; min-width: 0; }
+  header, .split, .title, .hero, .seg, .brand { display: flex; align-items: center; gap: 10px; }
+  header, .split { justify-content: space-between; flex-wrap: wrap; }
+  .brand { font-size: 19px; letter-spacing: -.5px; font-weight: 650; }
+  .brand svg { color: var(--pool); }
+  .title { font-weight: 600; font-size: 16px; margin: 0; }
+  .sub, small, #sync { color: var(--text-muted); font-size: 13px; font-weight: 400; }
+  .overview { display: grid; grid-template-columns: minmax(0,1fr) 286px; gap: 16px; }
+  .eyebrow { font-size: 11px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase; color: var(--text-secondary); }
+  .hero { align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 6px 0; }
+  .big { font-size: clamp(38px,5vw,54px); letter-spacing: -.055em; font-weight: 650; line-height: 1.1; }
+  .of { color: var(--text-muted); }
+  .seg { background: #101011; border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
+  button { border: 0; background: none; color: var(--text-secondary); font: inherit; font-weight: 500; padding: 6px 12px; border-radius: 7px; cursor: pointer; }
+  button:hover { color: white; background: var(--surface-2); }
+  button[aria-pressed=true] { color: white; background: #303032; box-shadow: 0 1px 4px #0005; }
+  button:focus-visible { outline: 2px solid var(--pool); }
+  [data-provider] { display: flex; align-items: center; gap: 8px; }
+  [data-provider]::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #f48e60; }
+  [data-provider=codex]::before { background: #51dbb2; }
+  [data-days] { font-size: 12px; padding: 5px 10px; }
+  .summary { display: flex; flex-direction: column; justify-content: space-between; gap: 18px; }
+  .summary > div + div { border-top: 1px solid var(--border); padding-top: 16px; }
+  .metric { font-size: 24px; font-weight: 600; letter-spacing: -.04em; margin: 5px 0 2px; }
+  .summary .split { margin-top: 10px; gap: 4px; }
+  .summary small { display: block; }
+  .summary .split small { width: 100%; }
+  .summary strong { color: var(--pool); font-weight: 550; }
+  .summary, .tip { overflow-wrap: anywhere; }
   .chart { position: relative; }
   .chart svg { display: block; width: 100%; overflow: visible; }
   .legend { display: flex; gap: 22px; align-items: center; color: var(--text-secondary); margin-top: 6px; flex-wrap: wrap; }
@@ -56,16 +74,20 @@
   .tip .row { display: flex; justify-content: space-between; gap: 14px; }
   .tip .row span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); }
   .sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
-  .card h3 { margin: 0; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-  .card h3 .em { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .card h3 .status { flex: none; margin-left: auto; }
-  .card .val { font-size: 32px; font-weight: 700; margin: 6px 0 2px; }
-  .card .val small { font-size: 14px; color: var(--text-muted); font-weight: 400; }
-  .meter { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; position: relative; margin: 10px 0 2px; }
-  .meter i { position: absolute; inset: 0 auto 0 0; border-radius: 4px; }
-  .status { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
-  .status.warn { color: var(--warn); } .status.crit { color: var(--crit); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,310px),1fr)); gap: 14px; }
+  .card h3 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 15px; }
+  .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .badge { background: #ffffff0a; border: 1px solid var(--border); padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 500; color: var(--text-secondary); margin-left: auto; white-space: nowrap; }
+  .card .split { margin-top: 18px; align-items: baseline; gap: 4px; }
+  .card b { font-size: 19px; font-weight: 600; letter-spacing: -.03em; }
+  .card small { font-size: 12px; }
+  .meter { height: 6px; background: #313133; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .meter i { height: 100%; display: block; border-radius: inherit; }
+  .foot { margin-top: 16px; display: block; color: var(--text-muted); }
+  .warn { color: #ffbd71; }
+  .crit { color: #ff8983; }
+  #threads { overflow-x: auto; }
+  .threads .seg button { font-size: 12px; }
   .threads .title { margin-bottom: 10px; }
   .threads table { width: 100%; border-collapse: collapse; }
   .threads th { text-align: left; font-weight: 400; color: var(--text-muted); font-size: 12px; padding: 0 10px 6px 0; }
@@ -80,36 +102,63 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--surface-2); margin-right: 2px; }
   .dot.live { background: var(--series-2); animation: pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.35; } }
+  @media (max-width: 900px) {
+    .overview { grid-template-columns: minmax(0,1fr); }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); }
+    .summary > div + div { padding: 0; border: 0; }
+  }
+  @media (max-width: 600px) {
+    .viz-root { padding: 14px; }
+    .panel { padding: 16px; border-radius: 12px; }
+    .wrap { gap: 16px; }
+    header .seg { order: 3; width: 100%; }
+    [data-provider] { flex: 1; justify-content: center; }
+    .legend { font-size: 11px; gap: 10px; }
+    .legend svg { width: 16px; }
+    .summary > div + div { padding-top: 14px; border-top: 1px solid var(--border); }
+    .summary { grid-template-columns: 1fr; gap: 14px; }
+    .threads td, .threads th { padding-right: 16px; }
+    .tip { max-width: 85%; }
+  }
+  @media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
 </style>
 </head>
 <body>
 <div class="viz-root">
 <div class="wrap">
-  <section class="panel">
-    <div class="title">
-      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-        <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9 4.9 19.1M7 2.8l10 18.4M17 2.8 7 21.2"/></g></svg>
-      Claude <span class="sub" id="acct-count"></span>
+  <header>
+    <div class="brand"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M3 20V14M10 20V6M17 20V11M24 20V3"/></svg>Quota monitor</div>
+    <div class="seg" role="group" aria-label="Provider">
+      <button data-provider="claude">Claude</button><button data-provider="codex">Codex</button>
     </div>
-    <div class="hero"><span class="big" id="hero">–</span><span class="of" id="hero-of"></span></div>
-    <div class="controls">
+    <span id="sync" role="status">Connecting…</span>
+  </header>
+  <div class="overview">
+  <section class="panel">
+    <div class="split">
+      <span class="eyebrow">Weekly quota left</span>
       <div class="seg" role="group" aria-label="History range">
         <button data-days="3">3D</button><button data-days="7">7D</button><button data-days="14">14D</button>
       </div>
     </div>
+    <div class="hero"><span class="big" id="hero">–</span><span class="of" id="hero-of"></span></div>
     <div class="chart" id="pool-chart"></div>
     <div class="legend">
-      <span class="name">Pool</span>
       <span class="key"><svg width="26" height="4"><line x1="0" y1="2" x2="26" y2="2" stroke="var(--pool)" stroke-width="2.5"/></svg>Recorded</span>
       <span class="key"><svg width="26" height="4"><line x1="0" y1="2" x2="26" y2="2" stroke="var(--pool)" stroke-width="2.5" stroke-dasharray="1 4" stroke-linecap="round"/></svg>Estimated from logs</span>
       <span class="key"><svg width="26" height="4"><line x1="0" y1="2" x2="26" y2="2" stroke="var(--pool)" stroke-width="2" stroke-dasharray="6 4"/></svg>Projected</span>
     </div>
   </section>
 
+  <aside class="panel summary" id="summary"></aside>
+  </div>
+  <div class="split"><h2 class="title">Accounts <span class="sub" id="acct-count"></span></h2><small>100% per subscription</small></div>
   <section class="cards" id="cards"></section>
 
   <section class="panel threads">
-    <div class="title">Threads <span class="sub" id="threads-sub"></span></div>
+    <div class="split"><h2 class="title">Threads <span class="sub" id="threads-sub"></span></h2>
+      <div class="seg" role="group" aria-label="Thread scope"><button id="current" aria-pressed="true">Provider</button><button id="all" aria-pressed="false">All</button></div>
+    </div>
     <div id="threads"></div>
   </section>
 
@@ -120,6 +169,8 @@
 const COLORS = ["var(--series-1)", "var(--series-2)", "var(--series-3)"];
 const DAY = 86400;
 let data = null;
+let pools = null;
+let provider = localStorage.getItem("provider") === "codex" ? "codex" : "claude";
 let days = Number(localStorage.getItem("days") || 7);
 let hoverT = null;
 
@@ -141,8 +192,9 @@ const el = (tag, attrs = {}) => {
 async function load() {
   try {
     const res = await fetch("api/data");
-    data = await res.json();
+    pools = await res.json();
   } catch {
+    $("sync").textContent = "Reconnecting…";
     setTimeout(load, 2000); // server still starting
     return;
   }
@@ -206,7 +258,7 @@ function drawChart(container, { key, height, max, color, area, labels, ticksY, m
   }
   // day ticks
   const d0 = new Date(x0 * 1000); d0.setHours(0, 0, 0, 0);
-  const stepDays = (x1 - x0) / DAY > 12 ? 2 : 1;
+  const stepDays = Math.max(1, Math.ceil((x1 - x0) / DAY * 66 / Math.max(1, W - m.l - m.r)));
   for (let d = new Date(d0); d.getTime() / 1000 <= x1; d.setDate(d.getDate() + stepDays)) {
     const t = d.getTime() / 1000; if (t < x0) continue;
     const labelFits = X(t + DAY * stepDays / 2) < W - m.r - 16;
@@ -293,13 +345,13 @@ function drawChart(container, { key, height, max, color, area, labels, ticksY, m
       data.accounts.forEach((a, i) => {
         const s = seriesFor(a.email), pts = p.projected ? s.proj : s.hist;
         let v = null; for (const q of pts) { if (q.t <= t) v = q.v; else break; }
-        if (v != null) rows += `<div class="row"><span><i class="sw" style="background:${COLORS[i % 3]}"></i>${short(a.email)}</span><span>${fmtPct(v)}</span></div>`;
+        if (v != null) rows += `<div class="row"><span><i class="sw" style="background:${COLORS[i % COLORS.length]}"></i>${esc(short(a.label ?? a.email))}</span><span>${fmtPct(v)}</span></div>`;
       });
     }
     tip.innerHTML = `<div class="when">${fmtWhen(t)} · ${kind}</div>${rows}`;
     tip.style.display = "block";
     const left = x + 14 + tip.offsetWidth > W ? x - 14 - tip.offsetWidth : x + 14;
-    tip.style.left = `${left}px`; tip.style.top = `${mini ? 0 : m.t}px`;
+    tip.style.left = `${Math.max(0, left)}px`; tip.style.top = `${mini ? 0 : m.t}px`;
   };
   const toT = (ev) => {
     const r = svg.getBoundingClientRect();
@@ -314,46 +366,104 @@ function drawChart(container, { key, height, max, color, area, labels, ticksY, m
 let charts = [];
 function setHover(t) { hoverT = t; charts.forEach((c) => c._hover(t)); }
 
+function creditLabel(balance) {
+  if (balance === "unlimited") return "Unlimited";
+  if (balance === "true") return "Available · balance not reported";
+  if (balance === "false") return "No credits available";
+  return `${Number(balance).toLocaleString()} credits`;
+}
+
+function renderSummary() {
+  const resets = [];
+  for (const account of data.accounts.filter((account) => account.active)) {
+    const detail = account.detail ?? account.latest;
+    for (const [name, at] of [["Weekly", account.latest?.reset], ["5h", detail?.five_reset]]) {
+      if (at > data.now) resets.push({name, at, label: short(account.label ?? account.email)});
+    }
+  }
+  const next = resets.sort((left, right) => left.at - right.at)[0];
+  const workspace = data.workspace;
+  const routes = Object.entries(data.fallback ?? {});
+  $("summary").innerHTML = `<div><div class="eyebrow">Next reset</div>${next
+    ? `<div class="metric" title="${fmtWhen(next.at)}">${fmtIn(next.at - data.now)}</div><small>${esc(next.label)} · ${next.name} window</small>`
+    : `<div class="metric">–</div><small>No reset reported</small>`}</div>
+    ${provider === "codex" ? `<div><div class="eyebrow">Business workspace</div>${workspace
+      ? `<div class="metric">${creditLabel(workspace.balance)}</div><small>Reported ${fmtAgo(data.now - workspace.credit_at)}</small>`
+      : `<div class="metric">–</div><small>Credit balance not reported</small>`}</div>` : ""}
+    <div><div class="eyebrow">Paid API fallback · 7 days</div>
+    ${routes.map(([name, entry]) => `<div class="split"><b>${esc(name)}</b><strong>${entry.events} ${entry.events === 1 ? "route" : "routes"}</strong><small>${entry.last ? `Last routed ${fmtAgo(data.now - entry.last)}` : "No routes recorded"}</small></div>`).join("") || "<small>No routing data</small>"}
+    <small class="foot">Routes count proxy decisions, not charges.</small></div>`;
+}
+
+function quotaMeter(label, value, reset, color) {
+  const tone = value === 0 ? "crit" : value != null && value < 20 ? "warn" : "";
+  return `<div class="split"><span>${label} <b class="${tone}">${fmtPct(value)}</b></span>
+    <small>${reset ? `Resets in ${fmtIn(reset - data.now)}` : "Awaiting data"}</small></div>
+    <div class="meter"><i style="width:${Math.max(0, Math.min(100, value ?? 0))}%;background:${color}"></i></div>`;
+}
 function render() {
+  if (!pools) return;
+  data = provider === "codex" ? pools.codex : pools;
+  document.querySelector(".wrap").style.setProperty("--pool", provider === "codex" ? "#51dbb2" : "#f48e60");
+  $("sync").textContent = `Updated ${new Date(data.now * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}`;
+  $("current").textContent = provider === "codex" ? "Codex" : "Claude";
+  document.querySelectorAll("[data-provider]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.provider === provider)));
   charts = [];
   const accts = data.accounts.filter((a) => a.active);
   const cap = data.capacity;
   const now = data.now;
   const poolNow = data.pool.at(-1);
+  renderSummary();
   $("acct-count").textContent = `${accts.length} subscription${accts.length === 1 ? "" : "s"}`;
   $("hero").textContent = fmtPct(poolNow);
-  $("hero-of").textContent = `of ${cap}% weekly left`;
+  $("hero-of").textContent = `of ${cap}% pooled`;
 
 
-  document.querySelectorAll(".seg button").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.days) === days)));
+  document.querySelectorAll("[data-days]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.days) === days)));
 
-  const top = Math.ceil(Math.max(cap, ...data.pool.filter((v) => v != null)) / 100) * 100;
-  drawChart($("pool-chart"), { key: "pool", height: 300, max: top, color: "var(--pool)", area: true, labels: true, ticksY: Array.from({ length: top / 100 + 1 }, (_, i) => i * 100) });
+  const top = Math.ceil(Math.max(100, cap, ...data.pool.filter((v) => v != null)) / 100) * 100;
+  if (poolNow == null) {
+    $("hero-of").textContent = cap ? "Waiting for weekly quota data" : "No active subscriptions";
+  }
+  const tick = Math.ceil(top / 500) * 100;
+  const ticksY = Array.from({ length: Math.ceil(top / tick) }, (_, index) => index * tick).concat(top);
+  drawChart($("pool-chart"), { key: "pool", height: innerWidth < 600 ? 200 : 258, max: top, color: "var(--pool)", area: true, labels: true, ticksY });
 
   // account cards
   const cards = $("cards"); cards.innerHTML = "";
-  data.accounts.forEach((a, i) => {
-    const color = COLORS[i % 3];
-    const L = a.latest;
-    const card = document.createElement("article"); card.className = "panel card";
-    const util = L?.util ?? null;
-    const remaining = L ? (L.reset && now >= L.reset ? 100 : 100 - util) : null;
-    const reset = L?.reset ? (L.reset > now ? L.reset : L.reset + 7 * DAY) : null;
-    let status = "";
-    if (remaining != null && remaining <= (a.reserve || 0)) status = `<span class="status crit">● at reserve</span>`;
-    else if (remaining != null && remaining < 20) status = `<span class="status warn">▲ low</span>`;
-    card.innerHTML = `
-      <h3><i class="sw" style="background:${color}"></i><span class="em" title="${a.email}">${short(a.email)}</span>${status}</h3>
-      <div class="val">${fmtPct(remaining)} <small>${reset ? `resets in ${fmtIn(reset - now)}` : ""}</small></div>
-      <div class="meter" title="weekly remaining"><i style="width:${remaining ?? 0}%;background:${color}"></i></div>`;
-
+  const ordered = data.accounts.map((account, index) => ({account, index}));
+  if (provider === "codex") ordered.sort((left, right) => left.account.group.localeCompare(right.account.group));
+  for (const {account, index} of ordered) {
+    const color = COLORS[index % COLORS.length];
+    const latest = account.latest;
+    const detail = account.detail ?? latest;
+    const label = account.label ?? account.email;
+    const remaining = data.series[account.email].remaining.at(-1);
+    const reset = latest?.reset ? (latest.reset > now ? latest.reset : latest.reset + 7 * DAY) : null;
+    const five = detail?.five_util != null && detail.five_reset > now ? 100 - detail.five_util : null;
+    const status = !account.active ? "Inactive" : five === 0 ? "5h exhausted" : remaining != null && remaining <= account.reserve ? "At reserve" : "";
+    const card = document.createElement("article");
+    card.className = "panel card";
+    card.innerHTML = `<h3><i class="sw" style="background:${color}"></i><span class="em" title="${esc(label)}">${esc(short(label))}</span>
+      ${account.group ? `<span class="badge">${esc(account.group)}</span>` : ""}</h3>
+      ${quotaMeter("Weekly", remaining, reset, color)}
+      ${five != null ? quotaMeter("5h", five, detail.five_reset, color) : ""}
+      <small class="foot">${status ? `<span class="warn">${status}</span> · ` : ""}${latest ? `Updated ${fmtAgo(now - latest.t)}` : "No weekly reading"}
+      ${detail?.balance && account.group === "Personal" ? ` · ${creditLabel(detail.balance)}` : ""}</small>`;
     cards.append(card);
-  });
+  }
   if (hoverT != null) setHover(hoverT);
   renderThreads(); // account colors come from data
 }
 
-document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => {
+document.querySelectorAll("[data-provider]").forEach((button) => button.addEventListener("click", () => {
+  provider = button.dataset.provider;
+  localStorage.setItem("provider", provider);
+  loadThreads();
+  hoverT = null;
+  render();
+}));
+document.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => {
   days = Number(b.dataset.days); localStorage.setItem("days", days); render();
 }));
 let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => data && render(), 120); });
@@ -363,22 +473,37 @@ const esc = (v) => String(v).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 function fmtAgo(sec) {
   if (sec < 60) return `${Math.max(0, Math.round(sec))}s ago`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec >= DAY) return `${Math.floor(sec / DAY)}d ago`;
   return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m ago`;
 }
 function acctCell(name) {
   const i = data ? data.accounts.findIndex((a) => a.email === name) : -1;
   const sw = i >= 0 ? `<i class="sw" style="background:${COLORS[i % 3]}"></i>` : `<i class="sw" style="background:var(--surface-2)"></i>`;
-  return `<span class="acct">${sw}${esc(name.includes("@") ? short(name) : name)}</span>`;
+  return `<span class="acct">${sw}${esc(short(data?.accounts[i]?.label ?? name))}</span>`;
 }
 let threadData = null;
+let allThreads = false;
+for (const id of ["current", "all"]) {
+  $(id).onclick = () => {
+    allThreads = id === "all";
+    $("all").setAttribute("aria-pressed", String(allThreads));
+    $("current").setAttribute("aria-pressed", String(!allThreads));
+    loadThreads();
+  };
+}
 async function loadThreads() {
-  try { threadData = await (await fetch("api/threads")).json(); } catch { return; }
+  const scope = allThreads ? "" : provider;
+  try {
+    const result = await (await fetch(`api/threads?provider=${scope}`)).json();
+    if (scope !== (allThreads ? "" : provider)) return;
+    threadData = result;
+  } catch { return; }
   renderThreads();
 }
 function renderThreads() {
   if (!threadData) return;
   const now = threadData.now;
-  const rows = threadData.threads;
+  const rows = threadData.threads.filter((thread) => allThreads || thread.provider === provider);
   const live = rows.filter((t) => now - t.last < LIVE).length;
   $("threads-sub").textContent = live ? `${live} live` : "last 12h";
   if (!rows.length) { $("threads").innerHTML = `<div class="empty">No threads in the last 12h.</div>`; return; }

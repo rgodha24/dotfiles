@@ -31,6 +31,9 @@
       ./patches/cliproxyapi-tier-affinity.patch
       # log 16 chars of session ids (was 8, i.e. "claude:" + 1 char) so claude-status can tell threads apart
       ./patches/cliproxyapi-session-log.patch
+      ./patches/cliproxyapi-codex-quota.patch
+      ./patches/cliproxyapi-codex-five-hour.patch
+      ./patches/cliproxyapi-codex-fallback.patch
     ];
 
     subPackages = ["cmd/server"];
@@ -54,7 +57,8 @@
 
   # secret file names under secretsDir; empty files are fine, the key is then just unusable
   anthropicKeys = ["anthropic-gatech" "anthropic-gmail"];
-  secretNames = ["management-key" "opencode-go-key"] ++ anthropicKeys;
+  apiKeyNames = ["opencode-go-key" "openai-api"] ++ anthropicKeys;
+  secretNames = ["management-key"] ++ apiKeyNames;
 
   settings = {
     config-version = 8;
@@ -94,6 +98,15 @@
           {api-key = "@anthropic-gatech@";} # gatech account
           {api-key = "@anthropic-gmail@";} # gmail acc
         ];
+      }
+    ];
+
+    api-keys.codex = [
+      {
+        name = "openai-api";
+        base-url = "https://api.openai.com/v1";
+        priority = -10;
+        keys = [{api-key = "@openai-api@";}];
       }
     ];
 
@@ -159,7 +172,7 @@ in {
       run install -m600 /dev/null ${secretsDir}/management-key
       ${unstable.openssl}/bin/openssl rand -hex 24 > ${secretsDir}/management-key
     fi
-    for name in opencode-go-key ${lib.concatStringsSep " " anthropicKeys}; do
+    for name in ${lib.concatStringsSep " " apiKeyNames}; do
       if [ ! -e ${secretsDir}/$name ]; then
         run install -m600 /dev/null ${secretsDir}/$name
       fi
