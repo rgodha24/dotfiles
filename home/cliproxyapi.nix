@@ -34,6 +34,9 @@
       ./patches/cliproxyapi-codex-quota.patch
       ./patches/cliproxyapi-codex-five-hour.patch
       ./patches/cliproxyapi-codex-fallback.patch
+      # codex: new sessions round-robin across seats with a live 5h window; weekly-only subs
+      # (pro / pro lite) take overflow once every seat is capped; no weekly reserve or floor
+      ./patches/cliproxyapi-codex-rotation.patch
     ];
 
     subPackages = ["cmd/server"];

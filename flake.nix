@@ -10,8 +10,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     pkgsunstable.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # pinned for neovim 0.11 until plugins are compatible with 0.12
-    pkgs-neovim.url = "github:NixOS/nixpkgs/2fc6539b481e1d2569f25f8799236694180c0993";
     fenix = {
       url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -23,17 +21,9 @@
     lumen = {
       url = "github:rgodha24/lumen";
     };
-    # claude-code, codex, opencode, pi, t3code on their fastest channels, bumped hourly
+    # agy, claude-code, codex, herdr, opencode, pi, t3code on their fastest channels, bumped hourly
     agents = {
       url = "github:rgodha24/agents.nix";
-      inputs.nixpkgs.follows = "pkgsunstable";
-    };
-    herdr = {
-      url = "github:ogulcancelik/herdr";
-      inputs.nixpkgs.follows = "pkgsunstable";
-    };
-    pi = {
-      url = "github:lukasl-dev/pi.nix";
       inputs.nixpkgs.follows = "pkgsunstable";
     };
   };
@@ -41,15 +31,12 @@
   outputs = {
     nixpkgs,
     pkgsunstable,
-    pkgs-neovim,
     home-manager,
     determinate,
     fenix,
     ghfs,
     lumen,
     agents,
-    herdr,
-    pi,
     ...
   }: let
     linuxSystem = "x86_64-linux";
@@ -65,11 +52,6 @@
         config.allowUnfree = true;
       };
     unstable = unstableFor linuxSystem;
-    neovim-pin =
-      (import pkgs-neovim {
-        system = linuxSystem;
-        config.allowUnfree = true;
-      }).neovim;
     fenixPkgs = fenix.packages.${linuxSystem};
   in {
     nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
@@ -90,7 +72,7 @@
     homeConfigurations.nixos = home-manager.lib.homeManagerConfiguration {
       pkgs = pkgsFor linuxSystem;
       extraSpecialArgs = {
-        inherit unstable pkgsunstable fenixPkgs ghfs lumen agents herdr pi neovim-pin;
+        inherit unstable pkgsunstable fenixPkgs ghfs lumen agents;
         system = linuxSystem;
       };
       modules = [
@@ -108,13 +90,6 @@
         inherit ghfs;
         inherit lumen;
         inherit agents;
-        inherit herdr;
-        inherit pi;
-        neovim-pin =
-          (import pkgs-neovim {
-            system = darwinSystem;
-            config.allowUnfree = true;
-          }).neovim;
       };
       modules = [
         ghfs.homeManagerModules.default

@@ -7,9 +7,6 @@
   system,
   lumen,
   agents,
-  neovim-pin,
-  herdr,
-  pi,
   ...
 }: let
   claudeCodePkg = agents.packages.${system}.claude-code;
@@ -169,18 +166,25 @@ in {
   home.file.".pi/agent/extensions/herdr-agent-state.ts".source = ../herdr/integrations/pi.ts;
   home.file.".claude/hooks/herdr-agent-state.sh".source = ../herdr/integrations/claude.sh;
 
-  imports = [pi.homeModules.default ./cliproxyapi-client.nix];
-  programs.pi.coding-agent = {
-    enable = true;
-    package = agents.packages.${system}.pi;
-    settings = {
+  imports = [./cliproxyapi-client.nix];
+  # pi rewrites settings.json itself, so merge ours over it instead of symlinking it read-only
+  home.activation.piSettings = let
+    settings = pkgs.writeText "pi-settings.json" (builtins.toJSON {
       defaultProvider = "cliproxy-go";
       defaultModel = "glm-5.3";
       defaultThinkingLevel = "high";
       hideThinkingBlock = false;
       theme = "dark";
-    };
-  };
+    });
+  in
+    lib.hm.dag.entryAfter ["writeBoundary"] ''
+      f="$HOME/.pi/agent/settings.json"
+      run mkdir -p "$(dirname "$f")"
+      [ -L "$f" ] && run rm "$f"
+      [ -f "$f" ] || echo '{}' > "$f"
+      tmp=$(mktemp "$f.XXXXXX")
+      ${pkgs.jq}/bin/jq -s '.[0] * .[1]' "$f" ${settings} > "$tmp" && chmod 600 "$tmp" && run mv "$tmp" "$f"
+    '';
 
   home.file.".pi/agent/extensions" = {
     source = ../pi/extensions;
@@ -265,14 +269,15 @@ in {
 
       starship
       fish
-      neovim-pin
+      unstable.neovim
       unstable.code-cursor
       # unstable.zed
 
       agents.packages.${system}.opencode
       agents.packages.${system}.codex
+      agents.packages.${system}.pi
       claudeCodePkg
-      herdr.packages.${system}.default
+      agents.packages.${system}.herdr
 
       unstable.prettierd
       stylua

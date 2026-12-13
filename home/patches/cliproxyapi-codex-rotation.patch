@@ -1,0 +1,476 @@
+diff --git a/sdk/cliproxy/auth/codex_fallback.go b/sdk/cliproxy/auth/codex_fallback.go
+index b80111d..7df54ea 100644
+--- a/sdk/cliproxy/auth/codex_fallback.go
++++ b/sdk/cliproxy/auth/codex_fallback.go
+@@ -28,11 +28,8 @@ func codexFallbackAllowed[Entry *Auth | *scheduledAuthMeta](pool map[string]Entr
+ 
+ func codexAtLimit(account *Auth, now time.Time) bool {
+ 	weekly, hasWeekly, shorter := codexQuotaWindows(account.Quota)
+-	if hasWeekly && weekly.hasUsed && weekly.reset.After(now) {
+-		facts := soonestResetFacts{weeklyReset: weekly.reset, weeklyUsed: weekly.used, hasWeeklyUsed: true, reserveFraction: soonestResetReserveFractionFor(account)}
+-		if facts.reserveTier(now) != soonestResetTierUsable {
+-			return true
+-		}
++	if hasWeekly && weekly.usedUp && weekly.reset.After(now) {
++		return true
+ 	}
+ 	for _, window := range shorter {
+ 		if window.length == 5*time.Hour && window.usedUp && window.reset.After(now) {
+diff --git a/sdk/cliproxy/auth/codex_fallback_test.go b/sdk/cliproxy/auth/codex_fallback_test.go
+index 68e46ff..d31a29f 100644
+--- a/sdk/cliproxy/auth/codex_fallback_test.go
++++ b/sdk/cliproxy/auth/codex_fallback_test.go
+@@ -17,8 +17,8 @@ func TestCodexFallbackLimits(t *testing.T) {
+ 	}{
+ 		{"five hours", "300", "100", time.Hour, true},
+ 		{"weekly", "10080", "100", time.Hour, true},
+-		{"reserve", "10080", "98", 24 * time.Hour, true},
+-		{"released reserve", "10080", "98", time.Hour, false},
++		{"last two percent", "10080", "98", 24 * time.Hour, false},
++		{"last percent", "10080", "99.5", time.Hour, false},
+ 		{"partial", "10080", "34", time.Hour, false},
+ 		{"expired", "300", "100", -time.Minute, false},
+ 		{"unknown", "", "", time.Hour, false},
+diff --git a/sdk/cliproxy/auth/codex_five_hour_test.go b/sdk/cliproxy/auth/codex_five_hour_test.go
+index 9610b00..63b42c1 100644
+--- a/sdk/cliproxy/auth/codex_five_hour_test.go
++++ b/sdk/cliproxy/auth/codex_five_hour_test.go
+@@ -29,15 +29,21 @@ func TestCodexFiveHourPriority(t *testing.T) {
+ 	}{
+ 		{"short before weekly", dual.rank(now, false), weekly},
+ 		{"short only", facts(time.Hour, "20", "").rank(now, false), weekly},
+-		{"earlier short reset", dual.rank(now, false), facts(2*time.Hour, "10", "").rank(now, false)},
+ 		{"exhausted", weekly, facts(time.Hour, "100", "20").rank(now, false)},
+-		{"reserve", weekly, facts(time.Hour, "20", "98").rank(now, false)},
++		{"no reserve", facts(time.Hour, "20", "99").rank(now, false), weekly},
+ 		{"probe", facts(0, "", "").rank(now, false), dual.rank(now, false)},
+ 	} {
+ 		if !test.first.less(test.second) || test.second.less(test.first) {
+ 			t.Errorf("%s: expected %+v before %+v", test.name, test.first, test.second)
+ 		}
+ 	}
++	earlier, later := dual.rank(now, false), facts(2*time.Hour, "10", "").rank(now, false)
++	if !earlier.rotate || !later.rotate || earlier.less(later) || later.less(earlier) {
++		t.Fatal("seats with live five-hour windows should tie for round-robin")
++	}
++	if weekly.rotate {
++		t.Fatal("a seat without a five-hour window should not rotate")
++	}
+ 	if dual.rank(now.Add(time.Hour), false).class != soonestResetClassProbe || dual.rank(now.Add(time.Hour), true).class == soonestResetClassProbe {
+ 		t.Fatal("rolled five-hour window should trigger one probe")
+ 	}
+diff --git a/sdk/cliproxy/auth/codex_rotation_test.go b/sdk/cliproxy/auth/codex_rotation_test.go
+new file mode 100644
+index 0000000..2d3cae0
+--- /dev/null
++++ b/sdk/cliproxy/auth/codex_rotation_test.go
+@@ -0,0 +1,109 @@
++package auth
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func codexSeat(id string, now time.Time, fiveUsed string, fiveReset time.Duration) *Auth {
++	return codexSubscription(id, now, map[string]string{
++		"X-Codex-Primary-Window-Minutes":   "300",
++		"X-Codex-Primary-Used-Percent":     fiveUsed,
++		"X-Codex-Primary-Reset-At":         epochSignal(now.Add(fiveReset)),
++		"X-Codex-Secondary-Window-Minutes": "10080",
++		"X-Codex-Secondary-Used-Percent":   "40",
++		"X-Codex-Secondary-Reset-At":       epochSignal(now.Add(72 * time.Hour)),
++	})
++}
++
++func codexWeeklyOnly(id string, now time.Time, used string, reset time.Duration) *Auth {
++	return codexSubscription(id, now, map[string]string{
++		"X-Codex-Primary-Window-Minutes": "10080",
++		"X-Codex-Primary-Used-Percent":   used,
++		"X-Codex-Primary-Reset-At":       epochSignal(now.Add(reset)),
++	})
++}
++
++func TestCodexRotationPick(t *testing.T) {
++	now := time.Now()
++	paid := &Auth{ID: "paid", Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey}}
++	pool := []*Auth{
++		codexSeat("seat-c", now, "50", time.Hour),
++		codexSeat("seat-a", now, "10", 3*time.Hour),
++		codexSeat("seat-b", now, "99", 2*time.Hour),
++		codexWeeklyOnly("pro-late", now, "5", 6*24*time.Hour),
++		codexWeeklyOnly("pro-soon", now, "99.5", 24*time.Hour),
++		paid,
++	}
++	var cursor string
++	var got []string
++	for range 6 {
++		got = append(got, pickSoonestResetAuth(pool, now, nil, nil, true, &cursor).ID)
++	}
++	if want := "seat-a seat-b seat-c seat-a seat-b seat-c"; joinIDs(got) != want {
++		t.Fatalf("seats should rotate: got %s want %s", joinIDs(got), want)
++	}
++	// picks that never record results must not advance the rotation
++	if pickSoonestResetAuth(pool, now, nil, nil, false, &cursor).ID != "seat-a" || cursor != "seat-c" {
++		t.Fatal("unrecorded pick advanced the rotation")
++	}
++
++	// every seat out of its five-hour window: weekly-only subscriptions take overflow,
++	// soonest weekly reset first, and its last percent is spent (no floor)
++	drained := []*Auth{
++		codexSeat("seat-a", now, "100", time.Hour),
++		codexSeat("seat-b", now, "100", 2*time.Hour),
++		pool[3], pool[4], paid,
++	}
++	if picked := pickSoonestResetAuth(drained, now, nil, nil, true, &cursor); picked.ID != "pro-soon" {
++		t.Fatalf("overflow went to %s, want pro-soon", picked.ID)
++	}
++	if pickSoonestResetAuth(drained, now, nil, nil, true, &cursor).ID != "pro-soon" {
++		t.Fatal("weekly-only overflow should not rotate")
++	}
++}
++
++func joinIDs(ids []string) string {
++	out := ""
++	for i, id := range ids {
++		if i > 0 {
++			out += " "
++		}
++		out += id
++	}
++	return out
++}
++
++func TestCodexRotationManager(t *testing.T) {
++	ctx := context.Background()
++	now := time.Now()
++	model := "codex-rotation-model"
++	manager := NewManager(nil, &SoonestResetSelector{}, nil)
++	manager.RegisterExecutor(&quotaAttemptIsolationExecutor{})
++	registerSoonestResetModels(t, "codex", []string{"seat-a", "seat-b", "seat-c", "pro", "paid"}, model)
++	for _, account := range []*Auth{
++		codexSeat("seat-a", now, "10", 3*time.Hour),
++		codexSeat("seat-b", now, "60", time.Hour),
++		codexSeat("seat-c", now, "30", 2*time.Hour),
++		codexWeeklyOnly("pro", now, "1", 24*time.Hour),
++		{ID: "paid", Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey, "priority": "-10"}},
++	} {
++		if _, err := manager.Register(ctx, account); err != nil {
++			t.Fatal(err)
++		}
++	}
++	seen := map[string]int{}
++	for range 9 {
++		picked, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, cliproxyexecutor.Options{}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		seen[picked.ID]++
++	}
++	if seen["seat-a"] != 3 || seen["seat-b"] != 3 || seen["seat-c"] != 3 {
++		t.Fatalf("new sessions should spread evenly across seats, got %v", seen)
++	}
++}
+diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
+index 902dfb2..25b7acf 100644
+--- a/sdk/cliproxy/auth/scheduler.go
++++ b/sdk/cliproxy/auth/scheduler.go
+@@ -61,6 +61,8 @@ type providerScheduler struct {
+ 	modelShards map[string]*modelScheduler
+ 	// soonestResetProbes records soonest-reset probe picks across this provider's shards.
+ 	soonestResetProbes soonestResetProbes
++	// soonestResetCursor is the last rotating soonest-reset pick across this provider's shards.
++	soonestResetCursor string
+ }
+ 
+ // scheduledAuthMeta stores the immutable scheduling fields derived from an auth snapshot.
+@@ -690,7 +692,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+ 				if rank.tier == soonestResetTierFloor {
+ 					continue
+ 				}
+-				if best == nil || soonestResetPrefers(rank, entry.auth.ID, bestRank, best.auth.ID) {
++				if best == nil || soonestResetPrefers(rank, entry.auth.ID, bestRank, best.auth.ID, shard.soonestResetCursorLocked()) {
+ 					best = entry
+ 					bestShard = shard
+ 					bestRank = rank
+@@ -1975,7 +1977,7 @@ func (m *modelScheduler) pickSoonestResetLocked(view *readyView, predicate func(
+ 		if rank.tier == soonestResetTierFloor {
+ 			continue
+ 		}
+-		if best == nil || rank.less(bestRank) {
++		if best == nil || soonestResetPrefers(rank, entry.auth.ID, bestRank, best.auth.ID, m.soonestResetCursorLocked()) {
+ 			best = entry
+ 			bestRank = rank
+ 		}
+@@ -2011,12 +2013,27 @@ func (m *modelScheduler) recordSoonestResetProbeLocked(auth *Auth, now time.Time
+ 		return
+ 	}
+ 	entry := m.entries[auth.ID]
+-	if entry == nil || entry.auth == nil || m.soonestResetRankLocked(entry, now).class != soonestResetClassProbe {
++	if entry == nil || entry.auth == nil {
++		return
++	}
++	rank := m.soonestResetRankLocked(entry, now)
++	if rank.rotate {
++		m.provider.soonestResetCursor = auth.ID
++	}
++	if rank.class != soonestResetClassProbe {
+ 		return
+ 	}
+ 	m.provider.soonestResetProbes.record(auth.ID, now)
+ }
+ 
++// soonestResetCursorLocked returns the provider's last rotating soonest-reset pick.
++func (m *modelScheduler) soonestResetCursorLocked() string {
++	if m == nil || m.provider == nil {
++		return ""
++	}
++	return m.provider.soonestResetCursor
++}
++
+ // pickWeighted returns the next ready entry using smooth weighted round-robin.
+ func (v *readyView) pickWeighted(predicate func(*scheduledAuth) bool) *scheduledAuth {
+ 	if v == nil || len(v.flat) == 0 {
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index 20a3094..454e465 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -107,6 +107,8 @@ type FillFirstSelector struct{}
+ type SoonestResetSelector struct {
+ 	mu     sync.Mutex
+ 	probes soonestResetProbes
++	// cursor is the last rotating pick, which round-robin continues after.
++	cursor string
+ }
+ 
+ type blockReason int
+@@ -1286,7 +1288,7 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
+ 	available = preferCodexWebsocketAuths(ctx, provider, available)
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	return pickSoonestResetAuth(available, now, known, &s.probes, soonestResetProbeAllowed(ctx)), nil
++	return pickSoonestResetAuth(available, now, known, &s.probes, soonestResetProbeAllowed(ctx), &s.cursor), nil
+ }
+ 
+ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
+diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
+index 5181f13..d595b25 100644
+--- a/sdk/cliproxy/auth/soonest_reset.go
++++ b/sdk/cliproxy/auth/soonest_reset.go
+@@ -78,6 +78,9 @@ type soonestResetFacts struct {
+ 	hasWeeklyUsed bool
+ 	// reserveFraction is the held-back share of the weekly window.
+ 	reserveFraction float64
++	// fullSpend reports a Codex subscription, which keeps no weekly reserve or floor: every
++	// last percent is spendable, and a window counts as out only once it is used up.
++	fullSpend bool
+ }
+ 
+ // soonestResetRank orders credentials for the soonest-reset strategy.
+@@ -89,6 +92,10 @@ type soonestResetRank struct {
+ 	weeklyReset time.Time
+ 	// tier is the weekly reserve tier; floor-tier credentials are never picked.
+ 	tier int
++	// rotate reports a usable credential with a live five-hour window. Such credentials tie
++	// with each other and are taken round-robin, so new sessions spread across five-hour
++	// windows instead of draining one; credentials without one only take overflow.
++	rotate bool
+ }
+ 
+ // soonestResetFactsFor parses the credential-level quota snapshot, which holds the latest
+@@ -101,6 +108,7 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 	observedAt := auth.Quota.ObservedAt
+ 	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
+ 	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
++	facts.fullSpend = provider == "codex" && facts.subscription
+ 	if provider == "codex" && !observedAt.IsZero() && facts.subscription {
+ 		signals := auth.Quota.Signals
+ 		plan := strings.ToLower(signals["X-Codex-Plan-Type"])
+@@ -183,11 +191,15 @@ func (f soonestResetFacts) rank(now time.Time, probePending bool) soonestResetRa
+ 	default:
+ 		rank.class = soonestResetClassSubscription
+ 	}
++	rank.rotate = !rank.fiveReset.IsZero() && !rank.exhausted && rank.class != soonestResetClassProbe
+ 	return rank
+ }
+ 
+ // reserveTier reports the weekly reserve tier at now.
+ func (f soonestResetFacts) reserveTier(now time.Time) int {
++	if f.fullSpend {
++		return soonestResetTierUsable
++	}
+ 	if !f.hasWeeklyUsed || !f.weeklyReset.After(now) {
+ 		// Without a known future reset the snapshot is stale: the window rolled over.
+ 		return soonestResetTierUsable
+@@ -279,6 +291,9 @@ func (r soonestResetRank) less(other soonestResetRank) bool {
+ 	if r.exhausted != other.exhausted {
+ 		return !r.exhausted
+ 	}
++	if r.rotate && other.rotate {
++		return false
++	}
+ 	if r.class != soonestResetClassProbe && other.class != soonestResetClassProbe {
+ 		if r.fiveReset.IsZero() != other.fiveReset.IsZero() {
+ 			return !r.fiveReset.IsZero()
+@@ -297,12 +312,21 @@ func (r soonestResetRank) less(other soonestResetRank) bool {
+ }
+ 
+ // soonestResetPrefers reports whether a candidate ranked rank with ID id should replace the
+-// current best. Equal ranks resolve to the lowest ID, matching fill-first.
+-func soonestResetPrefers(rank soonestResetRank, id string, best soonestResetRank, bestID string) bool {
++// current best. Equal ranks resolve to the lowest ID, matching fill-first, except that tied
++// rotating credentials resolve to the first ID after cursor, the last rotating pick.
++func soonestResetPrefers(rank soonestResetRank, id string, best soonestResetRank, bestID, cursor string) bool {
+ 	if rank.less(best) {
+ 		return true
+ 	}
+-	return !best.less(rank) && id < bestID
++	if best.less(rank) {
++		return false
++	}
++	if rank.rotate && best.rotate && cursor != "" {
++		if after, bestAfter := id > cursor, bestID > cursor; after != bestAfter {
++			return after
++		}
++	}
++	return id < bestID
+ }
+ 
+ // soonestResetProbes records when credentials were last picked to learn their weekly reset.
+@@ -402,11 +426,15 @@ func (m *Manager) withSoonestResetFactsForSelector(ctx context.Context, selector
+ // auth by its facts in known when present, else by its own snapshot. Pending probes in
+ // probes, when given, are respected; a pick that probes an unknown reset is recorded there
+ // when recordProbe is set.
+-func pickSoonestResetAuth(auths []*Auth, now time.Time, known map[string]soonestResetFacts, probes *soonestResetProbes, recordProbe bool) *Auth {
++func pickSoonestResetAuth(auths []*Auth, now time.Time, known map[string]soonestResetFacts, probes *soonestResetProbes, recordProbe bool, cursor *string) *Auth {
+ 	var pending soonestResetProbes
+ 	if probes != nil {
+ 		pending = *probes
+ 	}
++	var last string
++	if cursor != nil {
++		last = *cursor
++	}
+ 	var best *Auth
+ 	var bestRank soonestResetRank
+ 	for _, candidate := range auths {
+@@ -421,7 +449,7 @@ func pickSoonestResetAuth(auths []*Auth, now time.Time, known map[string]soonest
+ 		if rank.tier == soonestResetTierFloor {
+ 			continue
+ 		}
+-		if best == nil || soonestResetPrefers(rank, candidate.ID, bestRank, best.ID) {
++		if best == nil || soonestResetPrefers(rank, candidate.ID, bestRank, best.ID, last) {
+ 			best = candidate
+ 			bestRank = rank
+ 		}
+@@ -429,6 +457,9 @@ func pickSoonestResetAuth(auths []*Auth, now time.Time, known map[string]soonest
+ 	if best != nil && probes != nil && recordProbe && bestRank.class == soonestResetClassProbe {
+ 		probes.record(best.ID, now)
+ 	}
++	if best != nil && cursor != nil && recordProbe && bestRank.rotate {
++		*cursor = best.ID
++	}
+ 	return best
+ }
+ 
+diff --git a/sdk/cliproxy/auth/soonest_reset_reserve_test.go b/sdk/cliproxy/auth/soonest_reset_reserve_test.go
+index 8803ec3..cfaaf14 100644
+--- a/sdk/cliproxy/auth/soonest_reset_reserve_test.go
++++ b/sdk/cliproxy/auth/soonest_reset_reserve_test.go
+@@ -44,11 +44,16 @@ func TestSoonestResetReserveTier(t *testing.T) {
+ 		{"override zero", withWeeklyReserve(claudeSubscription("a", observed, claudeWeeklyUsedSignals(now, now.Add(48*time.Hour), 0.98)), 0), soonestResetTierUsable},
+ 		{"override invalid", withWeeklyReserve(claudeSubscription("a", observed, claudeWeeklyUsedSignals(now, now.Add(48*time.Hour), 0.97)), 150), soonestResetTierReserve},
+ 		{"unobserved", claudeSubscription("a", time.Time{}, nil), soonestResetTierUsable},
+-		{"codex in reserve", codexSubscription("a", observed, map[string]string{
++		{"codex keeps no reserve", codexSubscription("a", observed, map[string]string{
+ 			"X-Codex-Secondary-Used-Percent":   "98",
+ 			"X-Codex-Secondary-Window-Minutes": "10080",
+ 			"X-Codex-Secondary-Reset-At":       epochSignal(now.Add(24 * time.Hour)),
+-		}), soonestResetTierReserve},
++		}), soonestResetTierUsable},
++		{"codex keeps no floor", codexSubscription("a", observed, map[string]string{
++			"X-Codex-Secondary-Used-Percent":   "99.5",
++			"X-Codex-Secondary-Window-Minutes": "10080",
++			"X-Codex-Secondary-Reset-At":       epochSignal(now.Add(24 * time.Hour)),
++		}), soonestResetTierUsable},
+ 	} {
+ 		t.Run(testCase.name, func(t *testing.T) {
+ 			if got := soonestResetFactsFor(testCase.auth).reserveTier(now); got != testCase.tier {
+diff --git a/sdk/cliproxy/auth/soonest_reset_test.go b/sdk/cliproxy/auth/soonest_reset_test.go
+index 597bc0a..528da64 100644
+--- a/sdk/cliproxy/auth/soonest_reset_test.go
++++ b/sdk/cliproxy/auth/soonest_reset_test.go
+@@ -421,14 +421,14 @@ func TestPickSoonestResetAuthOrdering(t *testing.T) {
+ 		{auths: []*Auth{exhausted}, want: "exhausted"},
+ 	}
+ 	for index, step := range steps {
+-		if got := pickSoonestResetAuth(step.auths, now, nil, nil, true); got == nil || got.ID != step.want {
++		if got := pickSoonestResetAuth(step.auths, now, nil, nil, true, nil); got == nil || got.ID != step.want {
+ 			t.Fatalf("step %d picked %v, want %s", index, got, step.want)
+ 		}
+ 	}
+ 
+ 	twinB := claudeSubscription("twin-b", observed, claudeWeeklySignals(now, now.Add(24*time.Hour)))
+ 	twinA := claudeSubscription("twin-a", observed, claudeWeeklySignals(now, now.Add(24*time.Hour)))
+-	if got := pickSoonestResetAuth([]*Auth{twinB, twinA}, now, nil, nil, true); got.ID != "twin-a" {
++	if got := pickSoonestResetAuth([]*Auth{twinB, twinA}, now, nil, nil, true, nil); got.ID != "twin-a" {
+ 		t.Fatalf("tie picked %s, want lowest ID twin-a", got.ID)
+ 	}
+ }
+@@ -445,18 +445,18 @@ func TestPickSoonestResetAuthProbesEachUnknownOnce(t *testing.T) {
+ 
+ 	want := []string{"unknown-a", "unknown-b", "known", "known"}
+ 	for index, wantID := range want {
+-		if got := pickSoonestResetAuth(auths, now.Add(time.Duration(index)*time.Second), nil, &probes, true); got.ID != wantID {
++		if got := pickSoonestResetAuth(auths, now.Add(time.Duration(index)*time.Second), nil, &probes, true, nil); got.ID != wantID {
+ 			t.Fatalf("pick %d = %s, want %s", index, got.ID, wantID)
+ 		}
+ 	}
+ 	// Without a known reset, pending probes rank as subscriptions ahead of other credentials.
+ 	apiKey := &Auth{ID: "a-api-key", Provider: "claude", Attributes: map[string]string{AttributeAPIKey: "sk-ant-api03"}}
+-	if got := pickSoonestResetAuth([]*Auth{apiKey, unknownB, unknownA}, now.Add(time.Minute), nil, &probes, true); got.ID != "unknown-a" {
++	if got := pickSoonestResetAuth([]*Auth{apiKey, unknownB, unknownA}, now.Add(time.Minute), nil, &probes, true, nil); got.ID != "unknown-a" {
+ 		t.Fatalf("pick with pending probes = %s, want subscription unknown-a", got.ID)
+ 	}
+ 	// An answer that never arrives frees the credential for another probe after the hold.
+ 	later := now.Add(soonestResetProbeHold + time.Second)
+-	if got := pickSoonestResetAuth(auths, later, nil, &probes, true); got.ID != "unknown-a" {
++	if got := pickSoonestResetAuth(auths, later, nil, &probes, true, nil); got.ID != "unknown-a" {
+ 		t.Fatalf("pick after hold = %s, want probe unknown-a", got.ID)
+ 	}
+ 	if len(probes) != 1 {
+@@ -473,15 +473,15 @@ func TestPickSoonestResetAuthWithoutRecordingKeepsProbeAvailable(t *testing.T) {
+ 	auths := []*Auth{unknownB, unknownA}
+ 	var probes soonestResetProbes
+ 	for index := 0; index < 2; index++ {
+-		if got := pickSoonestResetAuth(auths, now, nil, &probes, false); got.ID != "unknown-a" {
++		if got := pickSoonestResetAuth(auths, now, nil, &probes, false, nil); got.ID != "unknown-a" {
+ 			t.Fatalf("unrecorded pick %d = %s, want unknown-a", index, got.ID)
+ 		}
+ 	}
+ 	if len(probes) != 0 {
+ 		t.Fatalf("probes = %v, want none recorded", probes)
+ 	}
+-	pickSoonestResetAuth(auths, now, nil, &probes, true)
+-	if got := pickSoonestResetAuth(auths, now, nil, &probes, false); got.ID != "unknown-b" {
++	pickSoonestResetAuth(auths, now, nil, &probes, true, nil)
++	if got := pickSoonestResetAuth(auths, now, nil, &probes, false, nil); got.ID != "unknown-b" {
+ 		t.Fatalf("unrecorded pick after a probe = %s, want unknown-b (pending probes are respected)", got.ID)
+ 	}
+ }
+@@ -1144,10 +1144,10 @@ func TestSoonestResetWindowlessRejectionKeepsCredentialUsedUp(t *testing.T) {
+ 		"Anthropic-Ratelimit-Unified-Representative-Claim": "five_hour",
+ 	})
+ 	recorded := map[string]soonestResetFacts{soonest.ID: soonestResetFactsFor(rejected).carry(soonestResetFactsFor(soonest))}
+-	if got := pickSoonestResetAuth([]*Auth{rejected, later}, now, recorded, nil, true); got.ID != later.ID {
++	if got := pickSoonestResetAuth([]*Auth{rejected, later}, now, recorded, nil, true, nil); got.ID != later.ID {
+ 		t.Fatalf("pick during the rejection = %s, want %s", got.ID, later.ID)
+ 	}
+-	if got := pickSoonestResetAuth([]*Auth{rejected, later}, now.Add(5*time.Hour), recorded, nil, true); got.ID != soonest.ID {
++	if got := pickSoonestResetAuth([]*Auth{rejected, later}, now.Add(5*time.Hour), recorded, nil, true, nil); got.ID != soonest.ID {
+ 		t.Fatalf("pick after the rejection = %s, want %s with its carried reset", got.ID, soonest.ID)
+ 	}
+ }

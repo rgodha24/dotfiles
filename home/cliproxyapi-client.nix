@@ -45,12 +45,11 @@
   '';
   piModels = withHub "models.json" ../pi/models.json;
 in {
-  programs.pi.coding-agent.models = piModels;
   home.file.".config/opencode/opencode.jsonc".source = withHub "opencode.jsonc" ../opencode/config.json5;
 
   home.activation.cliproxyapiClients = lib.hm.dag.entryAfter ["writeBoundary"] ''
     run ${pointClientsAtHub}
-    # the pi wrapper only seeds models.json when missing, so changes would never land
+    # reinstall on every switch so models.json changes always land
     run install -D -m600 ${piModels} "$HOME/.pi/agent/models.json"
   '';
 }
