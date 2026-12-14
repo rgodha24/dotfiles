@@ -1,12 +1,31 @@
+diff --git a/internal/watcher/synthesizer/config.go b/internal/watcher/synthesizer/config.go
+index b14e7af..1063ff9 100644
+--- a/internal/watcher/synthesizer/config.go
++++ b/internal/watcher/synthesizer/config.go
+@@ -215,6 +215,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []Config
+ 			idParts = append(idParts, poolID)
+ 		}
+ 		id, token := idGen.Next("claude:apikey", idParts...)
++		fmt.Printf("claude-fallback: %d %s\n", i, id)
+ 		attrs := map[string]string{
+ 			"source":       fmt.Sprintf("config:claude[%s]", token),
+ 			"config_index": strconv.Itoa(i),
+diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
+index 5844f99..ed59bb6 100644
 --- a/sdk/cliproxy/auth/soonest_reset.go
 +++ b/sdk/cliproxy/auth/soonest_reset.go
-@@ -4 +4,2 @@
--	"context"
-+	"context"
+@@ -2,6 +2,7 @@ package auth
+ 
+ import (
+ 	"context"
 +	"fmt"
-@@ -99 +100,22 @@
--	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
-+	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
+ 	"math"
+ 	"strconv"
+ 	"strings"
+@@ -97,10 +98,34 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+ 	observedAt := auth.Quota.ObservedAt
+ 	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
 +	if provider == "codex" && !observedAt.IsZero() && soonestResetSubscription(provider, auth) {
 +		signals := auth.Quota.Signals
 +		plan := strings.ToLower(signals["X-Codex-Plan-Type"])
@@ -28,15 +47,13 @@
 +		}
 +		fmt.Printf("codex-detail: %d %t %s %d %.4f %s\n", observedAt.Unix(), business, balance, reset, used, auth.ID)
 +	}
-@@ -103 +125,4 @@
--		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
-+		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
+ 	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
+ 	if hasWeekly {
+ 		facts.weeklyReset = weekly.reset
+ 		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
 +		if provider == "codex" && facts.subscription && weekly.hasUsed && !observedAt.IsZero() && weekly.reset.After(observedAt) {
 +			fmt.Printf("codex-weekly: %d %d %.4f %s\n", observedAt.Unix(), weekly.reset.Unix(), weekly.used*100, auth.ID)
 +		}
---- a/internal/watcher/synthesizer/config.go
-+++ b/internal/watcher/synthesizer/config.go
-@@ -217 +217,2 @@
--		id, token := idGen.Next("claude:apikey", idParts...)
-+		id, token := idGen.Next("claude:apikey", idParts...)
-+		fmt.Printf("claude-fallback: %d %s\n", i, id)
+ 		windows = append(windows, weekly)
+ 	}
+ 	for _, window := range windows {

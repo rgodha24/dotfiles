@@ -1,33 +1,6 @@
---- a/sdk/cliproxy/auth/soonest_reset.go
-+++ b/sdk/cliproxy/auth/soonest_reset.go
-@@ -62,0 +63 @@
-+	fiveReset time.Time
-@@ -83,0 +85 @@
-+	fiveReset time.Time
-@@ -101 +103,2 @@
--	if provider == "codex" && !observedAt.IsZero() && soonestResetSubscription(provider, auth) {
-+	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
-+	if provider == "codex" && !observedAt.IsZero() && facts.subscription {
-@@ -116,0 +120 @@
-+				facts.fiveReset = window.reset
-@@ -122 +125,0 @@
--	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
-@@ -164,0 +168,6 @@
-+	if f.fiveReset.After(now) {
-+		rank.fiveReset = f.fiveReset
-+	} else if !f.fiveReset.IsZero() && !probePending {
-+		rank.class = soonestResetClassProbe
-+		return rank
-+	}
-@@ -271,0 +281,8 @@
-+	}
-+	if r.class != soonestResetClassProbe && other.class != soonestResetClassProbe {
-+		if r.fiveReset.IsZero() != other.fiveReset.IsZero() {
-+			return !r.fiveReset.IsZero()
-+		}
-+		if !r.fiveReset.Equal(other.fiveReset) {
-+			return r.fiveReset.Before(other.fiveReset)
-+		}
+diff --git a/sdk/cliproxy/auth/codex_five_hour_test.go b/sdk/cliproxy/auth/codex_five_hour_test.go
+new file mode 100644
+index 0000000..9610b00
 --- /dev/null
 +++ b/sdk/cliproxy/auth/codex_five_hour_test.go
 @@ -0,0 +1,44 @@
@@ -75,3 +48,75 @@
 +		t.Fatal("rolled five-hour window should trigger one probe")
 +	}
 +}
+diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
+index ed59bb6..5181f13 100644
+--- a/sdk/cliproxy/auth/soonest_reset.go
++++ b/sdk/cliproxy/auth/soonest_reset.go
+@@ -60,6 +60,7 @@ const (
+ 
+ // soonestResetFacts is what a credential's quota snapshot says, independent of the clock.
+ type soonestResetFacts struct {
++	fiveReset time.Time
+ 	// subscription reports that a request can teach the weekly reset: Claude and Codex
+ 	// subscription responses carry it in quota headers.
+ 	subscription bool
+@@ -81,6 +82,7 @@ type soonestResetFacts struct {
+ 
+ // soonestResetRank orders credentials for the soonest-reset strategy.
+ type soonestResetRank struct {
++	fiveReset time.Time
+ 	// exhausted reports that an observed usage window is used up and has not reset yet.
+ 	exhausted   bool
+ 	class       int
+@@ -98,7 +100,8 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+ 	observedAt := auth.Quota.ObservedAt
+ 	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
+-	if provider == "codex" && !observedAt.IsZero() && soonestResetSubscription(provider, auth) {
++	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
++	if provider == "codex" && !observedAt.IsZero() && facts.subscription {
+ 		signals := auth.Quota.Signals
+ 		plan := strings.ToLower(signals["X-Codex-Plan-Type"])
+ 		business := plan == "team" || plan == "business"
+@@ -114,12 +117,12 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 		var used float64
+ 		for _, window := range windows {
+ 			if window.length == 5*time.Hour && window.hasUsed && window.reset.After(observedAt) {
++				facts.fiveReset = window.reset
+ 				reset, used = window.reset.Unix(), window.used*100
+ 			}
+ 		}
+ 		fmt.Printf("codex-detail: %d %t %s %d %.4f %s\n", observedAt.Unix(), business, balance, reset, used, auth.ID)
+ 	}
+-	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
+ 	if hasWeekly {
+ 		facts.weeklyReset = weekly.reset
+ 		facts.weeklyUsed, facts.hasWeeklyUsed = weekly.used, weekly.hasUsed
+@@ -162,6 +165,12 @@ func (f soonestResetFacts) carry(previous soonestResetFacts) soonestResetFacts {
+ // rank ranks the facts at now. probePending reports a recent probe pick of the credential.
+ func (f soonestResetFacts) rank(now time.Time, probePending bool) soonestResetRank {
+ 	rank := soonestResetRank{exhausted: f.exhaustedUntil.After(now), class: soonestResetClassOther, tier: f.reserveTier(now)}
++	if f.fiveReset.After(now) {
++		rank.fiveReset = f.fiveReset
++	} else if !f.fiveReset.IsZero() && !probePending {
++		rank.class = soonestResetClassProbe
++		return rank
++	}
+ 	switch {
+ 	case f.weeklyReset.After(now):
+ 		rank.class = soonestResetClassKnown
+@@ -270,6 +279,14 @@ func (r soonestResetRank) less(other soonestResetRank) bool {
+ 	if r.exhausted != other.exhausted {
+ 		return !r.exhausted
+ 	}
++	if r.class != soonestResetClassProbe && other.class != soonestResetClassProbe {
++		if r.fiveReset.IsZero() != other.fiveReset.IsZero() {
++			return !r.fiveReset.IsZero()
++		}
++		if !r.fiveReset.Equal(other.fiveReset) {
++			return r.fiveReset.Before(other.fiveReset)
++		}
++	}
+ 	if r.class != other.class {
+ 		return r.class < other.class
+ 	}

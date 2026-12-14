@@ -1,8 +1,8 @@
 diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
-index b2922999..20a3094e 100644
+index 923d6a4..f6f118a 100644
 --- a/sdk/cliproxy/auth/selector.go
 +++ b/sdk/cliproxy/auth/selector.go
-@@ -3145,12 +3145,12 @@ func selectorLogEntry(ctx context.Context) *log.Entry {
+@@ -3260,12 +3260,12 @@ func selectorLogEntry(ctx context.Context) *log.Entry {
  	return log.NewEntry(log.StandardLogger())
  }
  

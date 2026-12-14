@@ -1,33 +1,6 @@
---- a/sdk/cliproxy/auth/conductor_selection.go
-+++ b/sdk/cliproxy/auth/conductor_selection.go
-@@ -112,4 +112,5 @@
--	decisions        bool
--	requiredKind     string
--	credentialPolicy string
--	disallowFreeAuth bool
-+	blockCodexFallback bool
-+	decisions          bool
-+	requiredKind       string
-+	credentialPolicy   string
-+	disallowFreeAuth   bool
-@@ -146,0 +148,3 @@
-+	if e.blockCodexFallback && auth.Provider == "codex" && auth.AuthKind() == AuthKindAPIKey {
-+		return false
-+	}
-@@ -2589,0 +2594 @@
-+	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
-@@ -3104,0 +3110 @@
-+	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
---- a/sdk/cliproxy/auth/scheduler.go
-+++ b/sdk/cliproxy/auth/scheduler.go
-@@ -494,0 +495,3 @@
-+	if strategy == schedulerStrategySoonestReset && providerKey == "codex" {
-+		eligibility.blockCodexFallback = !codexFallbackAllowed(providerState.auths, time.Now())
-+	}
-@@ -586,0 +590,3 @@
-+	}
-+	if codex := s.providers["codex"]; strategy == schedulerStrategySoonestReset && codex != nil {
-+		eligibility.blockCodexFallback = !codexFallbackAllowed(codex.auths, time.Now())
+diff --git a/sdk/cliproxy/auth/codex_fallback.go b/sdk/cliproxy/auth/codex_fallback.go
+new file mode 100644
+index 0000000..b80111d
 --- /dev/null
 +++ b/sdk/cliproxy/auth/codex_fallback.go
 @@ -0,0 +1,53 @@
@@ -84,6 +57,9 @@
 +	return account.Unavailable && account.Status == StatusError && account.NextRetryAfter.IsZero() &&
 +		account.NextRefreshAfter.IsZero() && strings.Contains(strings.ToLower(account.StatusMessage), "unauthorized")
 +}
+diff --git a/sdk/cliproxy/auth/codex_fallback_test.go b/sdk/cliproxy/auth/codex_fallback_test.go
+new file mode 100644
+index 0000000..68e46ff
 --- /dev/null
 +++ b/sdk/cliproxy/auth/codex_fallback_test.go
 @@ -0,0 +1,113 @@
@@ -200,3 +176,65 @@
 +		t.Fatal("pool with only a retrying subscription allowed paid traffic")
 +	}
 +}
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index 7ed2fc4..df27fae 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -110,6 +110,7 @@ type requiredAuthKindContextKey struct{}
+ type credentialPolicyContextKey struct{}
+ 
+ type authSelectionEligibility struct {
++	blockCodexFallback        bool
+ 	decisions                 bool
+ 	requiredKind              string
+ 	credentialPolicy          string
+@@ -196,6 +197,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
+ 	if auth == nil {
+ 		return false
+ 	}
++	if e.blockCodexFallback && auth.Provider == "codex" && auth.AuthKind() == AuthKindAPIKey {
++		return false
++	}
+ 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
+ 		return false
+ 	}
+@@ -2681,6 +2685,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+ 
+ 	m.mu.RLock()
+ 	selector := m.selector
++	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
+ 	executor, okExecutor := m.executorLocked(provider)
+ 	if !okExecutor {
+@@ -3200,6 +3205,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 
+ 	m.mu.RLock()
+ 	selector := m.selector
++	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
+ 	candidates := make([]*Auth, 0, len(m.auths))
+ 	modelKey := strings.TrimSpace(model)
+diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
+index e8c5b02..095faef 100644
+--- a/sdk/cliproxy/auth/scheduler.go
++++ b/sdk/cliproxy/auth/scheduler.go
+@@ -492,6 +492,9 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
+ 	if providerState == nil {
+ 		return nil, eligibility.noCandidateError(tried, false)
+ 	}
++	if strategy == schedulerStrategySoonestReset && providerKey == "codex" {
++		eligibility.blockCodexFallback = !codexFallbackAllowed(providerState.auths, time.Now())
++	}
+ 	shard := providerState.ensureModelLocked(modelKey, time.Now())
+ 	if shard == nil {
+ 		return nil, eligibility.noCandidateError(tried, false)
+@@ -589,6 +592,9 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+ 	if strategy == schedulerStrategyCurrent {
+ 		strategy = s.strategy
+ 	}
++	if codex := s.providers["codex"]; strategy == schedulerStrategySoonestReset && codex != nil {
++		eligibility.blockCodexFallback = !codexFallbackAllowed(codex.auths, time.Now())
++	}
+ 	if pinnedAuthID != "" && strategy != schedulerStrategyWeightedRoundRobin {
+ 		providerKey := s.authProviders[pinnedAuthID]
+ 		if providerKey == "" || !containsProvider(normalized, providerKey) {

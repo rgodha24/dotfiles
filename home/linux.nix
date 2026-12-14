@@ -10,6 +10,14 @@
   home.homeDirectory = "/home/rgodha";
   home.stateVersion = "25.05";
 
+  # Agent commands run through bash -lc, which skips interactive Fish setup.
+  home.file.".bash_profile".text = ''
+    case ":$PATH:" in
+      *":$HOME/.tesser/bin:"*) ;;
+      *) export PATH="$PATH:$HOME/.tesser/bin" ;;
+    esac
+  '';
+
   # Fonts
   fonts.fontconfig.enable = true;
   home.packages =

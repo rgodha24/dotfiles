@@ -7,6 +7,11 @@ First look for the repo's own skill: a SKILL.md and *.toml manifests in any of
 .claude/skills/devboxes, .claude/skills/tesser, .agents/skills/devboxes,
 .agents/skills/tesser at the repo root. Check all four; what you find there wins.
 
+Run tests and typechecks, including targeted reruns, on a Tesser workbench
+with `tesser exec -- <command>` from the worktree. If `command -v tesser`
+fails, try `"$HOME/.tesser/bin/tesser"` directly. Never scan the home directory
+for it. If the workbench is unavailable, report the blocker and keep checks remote.
+
 tesser explains itself. Before your first command:
 
     tesser --help          how it works, and the rules

@@ -3,6 +3,13 @@
   "plugin": [],
   "permission": "allow",
   "model": "cliproxy-go/glm-5.3",
+  "mcp": {
+    "browse": {
+      "type": "local",
+      "command": ["/home/rgodha/.local/bin/browse", "mcp"],
+      "enabled": true,
+    },
+  },
   "provider": {
     "cliproxy": {
       "name": "CLIProxyAPI",

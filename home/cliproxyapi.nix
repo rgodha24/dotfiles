@@ -4,7 +4,7 @@
   unstable,
   ...
 }: let
-  version = "8.1.15";
+  version = "8.1.27";
 
   # built from source to carry the soonest-reset routing strategy, which upstream
   # won't merge (quota-aware routing is out of scope for core, see issue #4715)
@@ -16,7 +16,7 @@
       owner = "router-for-me";
       repo = "CLIProxyAPI";
       rev = "v${version}";
-      hash = "sha256-VzvafCVJTcG6e3aZACMoUI93SaUKY14vqtNDiXnWDfw=";
+      hash = "sha256-4nhuKLSXxOGsvG6fo2JjPFkygLrebp+VoMbThZmCE1s=";
     };
     vendorHash = "sha256-WUbMD30d1CU1KWFey8dIG0K/lO4TCObiuDJowITRwk8=";
 
