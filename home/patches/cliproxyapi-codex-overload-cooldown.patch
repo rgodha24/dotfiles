@@ -1,0 +1,95 @@
+diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
+index 74cd6df..44262f8 100644
+--- a/sdk/cliproxy/auth/conductor_cooldown.go
++++ b/sdk/cliproxy/auth/conductor_cooldown.go
+@@ -139,7 +139,16 @@ func transientRetryDeadline(now time.Time, retryAfter *time.Duration, disableCoo
+ 		return time.Time{}
+ 	}
+ 	if retryAfter != nil && *retryAfter > 0 {
+-		return now.Add(*retryAfter)
++		delay := *retryAfter
++		// A positive transient-error-cooldown-seconds caps upstream 5xx
++		// Retry-After hints too, so a transient overload does not park every
++		// credential for minutes when another connection could succeed now.
++		if seconds > 0 {
++			if limit := time.Duration(seconds) * time.Second; delay > limit {
++				delay = limit
++			}
++		}
++		return now.Add(delay)
+ 	}
+ 	if seconds == 0 {
+ 		return now.Add(transientErrorCooldown)
+diff --git a/sdk/cliproxy/auth/transient_cooldown_cap_test.go b/sdk/cliproxy/auth/transient_cooldown_cap_test.go
+new file mode 100644
+index 0000000..fc50a1a
+--- /dev/null
++++ b/sdk/cliproxy/auth/transient_cooldown_cap_test.go
+@@ -0,0 +1,67 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestTransientRetryDeadlineCapsUpstreamHint(t *testing.T) {
++	now := time.Unix(1800000000, 0)
++	long := 6 * time.Minute
++	if got := transientRetryDeadline(now, &long, false, 0); !got.Equal(now.Add(long)) {
++		t.Fatalf("unset cap changed upstream hint: got %v want %v", got, now.Add(long))
++	}
++	if got := transientRetryDeadline(now, &long, false, 10); !got.Equal(now.Add(10 * time.Second)) {
++		t.Fatalf("capped hint: got %v want %v", got, now.Add(10*time.Second))
++	}
++	short := 3 * time.Second
++	if got := transientRetryDeadline(now, &short, false, 10); !got.Equal(now.Add(short)) {
++		t.Fatalf("short hint should not be raised: got %v want %v", got, now.Add(short))
++	}
++}
++
++func TestManager_MarkResult_CapsTransientRetryAfter(t *testing.T) {
++	prevQuota := quotaCooldownDisabled.Load()
++	quotaCooldownDisabled.Store(false)
++	prevTransient := transientErrorCooldownSeconds.Load()
++	SetTransientErrorCooldownSeconds(10)
++	t.Cleanup(func() {
++		quotaCooldownDisabled.Store(prevQuota)
++		transientErrorCooldownSeconds.Store(prevTransient)
++	})
++
++	m := NewManager(nil, nil, nil)
++	auth := &Auth{
++		ID:       "auth-transient-cap",
++		Provider: "claude",
++	}
++	if _, err := m.Register(context.Background(), auth); err != nil {
++		t.Fatalf("register auth: %v", err)
++	}
++
++	model := "test-model-transient-cap"
++	hint := 6 * time.Minute
++	m.MarkResult(context.Background(), Result{
++		AuthID:     auth.ID,
++		Provider:   auth.Provider,
++		Model:      model,
++		Success:    false,
++		Error:      &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "overloaded"},
++		RetryAfter: &hint,
++	})
++
++	updated, ok := m.GetByID(auth.ID)
++	if !ok || updated == nil {
++		t.Fatalf("expected auth to be present")
++	}
++	state := updated.ModelStates[model]
++	if state == nil {
++		t.Fatalf("expected model state to be present")
++	}
++	diff := time.Until(state.NextRetryAfter)
++	if diff < 8*time.Second || diff > 12*time.Second {
++		t.Fatalf("expected transient error cooldown capped at ~10 seconds, got %v", diff)
++	}
++}

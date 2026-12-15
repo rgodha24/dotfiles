@@ -6,8 +6,6 @@
 }: let
   version = "8.1.27";
 
-  # built from source to carry the soonest-reset routing strategy, which upstream
-  # won't merge (quota-aware routing is out of scope for core, see issue #4715)
   cliproxyapi = (unstable.buildGoModule.override {go = unstable.go_latest;}) {
     pname = "cliproxyapi";
     inherit version;
@@ -23,20 +21,18 @@
     # https://github.com/router-for-me/CLIProxyAPI/pull/7040
     patches = [
       ./patches/cliproxyapi-soonest-reset.patch
-      # spend the last 3% (auth json weekly_reserve_percent) of a weekly window only in its last 4h
-      # or once every account is there; never the last 1%
+      # Release weekly reserves in the last 4h or when all accounts reach them.
       ./patches/cliproxyapi-weekly-reserve.patch
-      # session bindings only hold within the best ready priority tier, so sessions that fell back
-      # to the anthropic api keys move back to a subscription as soon as one recovers
       ./patches/cliproxyapi-tier-affinity.patch
-      # log 16 chars of session ids (was 8, i.e. "claude:" + 1 char) so claude-status can tell threads apart
       ./patches/cliproxyapi-session-log.patch
       ./patches/cliproxyapi-codex-quota.patch
       ./patches/cliproxyapi-codex-five-hour.patch
       ./patches/cliproxyapi-codex-fallback.patch
-      # codex: new sessions round-robin across seats with a live 5h window; weekly-only subs
-      # (pro / pro lite) take overflow once every seat is capped; no weekly reserve or floor
       ./patches/cliproxyapi-codex-rotation.patch
+      ./patches/cliproxyapi-codex-overload-cooldown.patch
+      ./patches/cliproxyapi-codex-bootstrap-timing.patch
+      ./patches/cliproxyapi-codex-same-auth-retry.patch
+      ./patches/cliproxyapi-session-admission.patch
     ];
 
     subPackages = ["cmd/server"];
@@ -58,10 +54,17 @@
   cpaHome = "${config.home.homeDirectory}/.cli-proxy-api";
   secretsDir = "${cpaHome}/secrets";
 
-  # secret file names under secretsDir; empty files are fine, the key is then just unusable
   anthropicKeys = ["anthropic-gatech" "anthropic-gmail"];
   apiKeyNames = ["opencode-go-key" "openai-api"] ++ anthropicKeys;
   secretNames = ["management-key"] ++ apiKeyNames;
+
+  codexOverloadErrors = [
+    {
+      status = 503;
+      match = ["server_is_overloaded" "Our servers are currently overloaded"];
+      action = "stop";
+    }
+  ];
 
   settings = {
     config-version = 8;
@@ -83,16 +86,25 @@
       strategy = "soonest-reset";
       session-affinity = true;
       session-affinity-ttl = "1h";
+      session-affinity-rebind-on = "quota";
       retry = {
         request-retry = 3;
         max-retry-interval = 30;
       };
+      cooldown = {
+        transient-error-cooldown-seconds = 10;
+      };
+    };
+
+    upstream.codex = {
+      stream-bootstrap-buffering = true;
+      stream-bootstrap-timeout = "20s";
     };
 
     oauth.auth-dir = cpaHome;
+    oauth.request-scoped-errors.codex = codexOverloadErrors;
 
-    # worst-case fallback on paid api credits: subscription logins sit at priority 0, so these
-    # only get traffic once every subscription is out of quota or cooling down
+    # Paid keys rank below subscriptions (priority 0).
     api-keys.claude = [
       {
         name = "anthropic-api";
@@ -107,6 +119,7 @@
     api-keys.codex = [
       {
         name = "openai-api";
+        request-scoped-errors = codexOverloadErrors;
         base-url = "https://api.openai.com/v1";
         priority = -10;
         keys = [{api-key = "@openai-api@";}];
@@ -118,8 +131,6 @@
         name = "opencode-go";
         prefix = "go";
         base-url = "https://opencode.ai/inference/go/openai/v1";
-        # go rejects requests without a per-conversation session id; $CPA-SESSION-ID is the
-        # session the proxy derives for any client (falls back to a hash of the conversation)
         headers = {
           x-opencode-session = "$CPA-SESSION-ID";
           User-Agent = "$User-Agent";
@@ -141,22 +152,41 @@
 
   configTemplate = (unstable.formats.yaml {}).generate "cliproxyapi.yaml" settings;
 
-  # the proxy rewrites its config, so it gets a fresh copy with secrets on every start
+  executable = "${cliproxyapi}/bin/cli-proxy-api";
+
   prepare = unstable.writeShellScript "cliproxyapi-prepare" ''
     set -euo pipefail
-    export PATH=${lib.makeBinPath [unstable.coreutils]}
-
-    for _ in $(seq 1 30); do
-      if ${lib.getBin unstable.glibc}/bin/getent hosts models.router-for.me >/dev/null 2>&1; then
-        break
+    umask 077
+    export PATH=${lib.makeBinPath [unstable.coreutils unstable.gnused]}
+    cd ${cpaHome}
+    tmp=$(mktemp .config.yaml.XXXXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    cp ${configTemplate} "$tmp"
+    if [ -f config.yaml ]; then
+      serverId=$(sed -nE 's/^  server-id: ([0-9a-f-]{36})$/\1/p' config.yaml)
+      if [ -n "$serverId" ]; then
+        sed -i "/^server:$/a\  server-id: $serverId" "$tmp"
       fi
-      sleep 1
-    done
-
-    install -m600 ${configTemplate} ${cpaHome}/config.yaml
+    fi
     for name in ${lib.concatStringsSep " " secretNames}; do
-      ${unstable.replace-secret}/bin/replace-secret "@$name@" ${secretsDir}/$name ${cpaHome}/config.yaml
+      ${unstable.replace-secret}/bin/replace-secret "@$name@" ${secretsDir}/$name "$tmp"
     done
+    mv -fT "$tmp" config.yaml
+
+    if [ "''${1:-}" = --reload ]; then
+      exit 0
+    fi
+
+    # Restore known Codex limits before the first request after a restart.
+    if ${unstable.systemd}/bin/journalctl --user -u cliproxyapi.service --since '7 days ago' -o cat --no-pager \
+        --grep '^codex-(weekly: [0-9]+ [0-9]+|detail: [0-9]+ (true|false) [^ ]+ [0-9]+) 100[.]0000 ' |
+      ${unstable.gawk}/bin/awk '
+        /^codex-weekly:/ { if ($3 > reset[$5]) reset[$5] = $3 }
+        /^codex-detail:/ { if ($5 > reset[$7]) reset[$7] = $5 }
+        END { for (id in reset) if (reset[id] > systime()) print reset[id], id }
+      ' > "$tmp"; then
+      mv -fT "$tmp" codex-limits
+    fi
 
     for f in ${cpaHome}/*.json; do
       [ -e "$f" ] || continue
@@ -182,17 +212,35 @@ in {
     done
   '';
 
+  # Handle binary upgrades and config reloads separately.
+  home.activation.cliproxyapiReload = lib.hm.dag.entryAfter ["reloadSystemd" "cliproxyapiSecrets"] ''
+    proxyPid=$(${config.systemd.user.systemctlPath} --user show cliproxyapi.service -p MainPID --value 2>/dev/null || true)
+    if [[ "$proxyPid" =~ ^[1-9][0-9]*$ ]]; then
+      if [[ ! /proc/$proxyPid/exe -ef ${executable} ]]; then
+        run ${config.systemd.user.systemctlPath} --user restart cliproxyapi.service
+      elif ! grep -Fxq "X-Restart-Triggers=${configTemplate}" \
+          "''${oldGenPath:-}/home-files/.config/systemd/user/cliproxyapi.service" 2>/dev/null; then
+        run ${prepare} --reload
+      fi
+    fi
+  '';
+
   systemd.user.services.cliproxyapi = {
     Unit = {
       Description = "CLIProxyAPI hub";
       After = ["network-online.target"];
+      X-RestartIfChanged = false;
       X-Restart-Triggers = [configTemplate];
     };
     Service = {
       Type = "simple";
+      Environment = [
+        "CPA_CLAUDE_SNAPSHOTS=${config.xdg.stateHome}/claude-status/snapshots.jsonl"
+        "CPA_CODEX_LIMITS=${cpaHome}/codex-limits"
+      ];
       WorkingDirectory = cpaHome;
       ExecStartPre = prepare;
-      ExecStart = "${cliproxyapi}/bin/cli-proxy-api -config ${cpaHome}/config.yaml";
+      ExecStart = "${executable} -config ${cpaHome}/config.yaml";
       Restart = "always";
       RestartSec = 5;
     };

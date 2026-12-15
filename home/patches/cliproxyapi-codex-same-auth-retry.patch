@@ -1,0 +1,284 @@
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index 6ef1040..083ced4 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -26,6 +26,43 @@ func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
+ 	}()
+ }
+ 
++const (
++	// codexSameAuthOverloadRetries retries a transient Codex overload on the same credential
++	// before rotating to another account, matching the official client's retry behavior.
++	codexSameAuthOverloadRetries    = 2
++	codexSameAuthOverloadRetryDelay = 250 * time.Millisecond
++)
++
++func shouldRetryCodexOverloadOnSameAuth(provider string, err error) bool {
++	if err == nil || canonicalSchedulingProvider(provider) != "codex" {
++		return false
++	}
++	if isRequestInvalidError(err) || isRequestStopError(err) || isSchedulerRejectError(err) ||
++		isTOSViolationErrorForProvider(provider, err) || isCredentialTerminatedError(err) ||
++		cliproxyexecutor.IsUpstreamWebsocketTurnError(err) || isCredentialScopedError(err) {
++		return false
++	}
++	// Respect explicit backoff for rate limits and gateway failures.
++	if status := statusCodeFromError(err); status == http.StatusTooManyRequests || status == http.StatusBadGateway {
++		if delay := retryAfterFromError(err); delay != nil && *delay > 0 {
++			return false
++		}
++	}
++	return isTemporaryOverloadError(err)
++}
++
++func waitCodexSameAuthOverloadRetry(ctx context.Context, retry int) error {
++	delay := time.Duration(retry+1) * codexSameAuthOverloadRetryDelay
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-timer.C:
++		return nil
++	}
++}
++
+ type streamBootstrapError struct {
+ 	cause   error
+ 	headers http.Header
+@@ -1146,6 +1183,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 			onUpstreamAttempt(auth)
+ 		}
+ 		var preRefreshStreamErr error
++		sameAuthOverloadRetriesUsed := 0
+ 		attemptCtx := startAttempt(execCtx)
+ 		startStream := time.Now()
+ 		var streamResult *cliproxyexecutor.StreamResult
+@@ -1209,6 +1247,38 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 				warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, durationStream, errStream)
+ 			}
+ 		}
++		if errStream != nil && !cliproxyexecutor.RequiredUpstreamWebsocket(execCtx) {
++			for sameAuthOverloadRetriesUsed < codexSameAuthOverloadRetries && shouldRetryCodexOverloadOnSameAuth(provider, errStream) {
++				retry := sameAuthOverloadRetriesUsed
++				sameAuthOverloadRetriesUsed++
++				abandonAttempt(streamResult)
++				if errWait := waitCodexSameAuthOverloadRetry(execCtx, retry); errWait != nil {
++					return nil, errWait
++				}
++				attemptCtx = startAttempt(execCtx)
++				startRetry := time.Now()
++				streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++				syncActiveAuth()
++				errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
++				if errCtx := execCtx.Err(); errCtx != nil {
++					abandonCanceledAttempt(streamResult, errStream)
++					return nil, errCtx
++				}
++				if errStream != nil {
++					abandonAttempt(streamResult)
++					warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startRetry), errStream)
++					continue
++				}
++				streamResult, errStream = validateStreamResult(streamResult, errStream)
++				errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
++				if errStream != nil {
++					abandonAttempt(streamResult)
++					warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startRetry), errStream)
++					continue
++				}
++				break
++			}
++		}
+ 		if !ephemeralResult {
+ 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, errStream); errCancel != nil {
+ 				abandonAttempt(streamResult)
+@@ -1332,6 +1402,52 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 				warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startStream), bootstrapErr)
+ 			}
+ 		}
++		if bootstrapErr != nil && !cliproxyexecutor.RequiredUpstreamWebsocket(execCtx) {
++			for sameAuthOverloadRetriesUsed < codexSameAuthOverloadRetries && shouldRetryCodexOverloadOnSameAuth(provider, bootstrapErr) {
++				retry := sameAuthOverloadRetriesUsed
++				sameAuthOverloadRetriesUsed++
++				abandonAttempt(streamResult)
++				if errWait := waitCodexSameAuthOverloadRetry(execCtx, retry); errWait != nil {
++					return nil, errWait
++				}
++				attemptCtx = startAttempt(execCtx)
++				startRetry := time.Now()
++				streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++				syncActiveAuth()
++				errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
++				if errCtx := execCtx.Err(); errCtx != nil {
++					abandonCanceledAttempt(streamResult, errStream)
++					return nil, errCtx
++				}
++				if errStream != nil {
++					abandonAttempt(streamResult)
++					bootstrapErr = errStream
++					warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startRetry), bootstrapErr)
++					continue
++				}
++				streamResult, errStream = validateStreamResult(streamResult, errStream)
++				errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
++				if errStream != nil {
++					abandonAttempt(streamResult)
++					bootstrapErr = errStream
++					warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startRetry), bootstrapErr)
++					continue
++				}
++				buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
++				syncActiveAuth()
++				bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
++				if errCtx := execCtx.Err(); errCtx != nil {
++					abandonCanceledAttempt(streamResult, bootstrapErr)
++					return nil, errCtx
++				}
++				if bootstrapErr != nil {
++					abandonAttempt(streamResult)
++					warnLogUpstreamFailure(execCtx, entry, provider, execModel, auth, time.Since(startRetry), bootstrapErr)
++					continue
++				}
++				break
++			}
++		}
+ 		if !ephemeralResult {
+ 			if errCancel := claudeOAuthRequestCancellation(execCtx, auth, bootstrapErr); errCancel != nil {
+ 				abandonAttempt(streamResult)
+diff --git a/sdk/cliproxy/auth/conductor_stream_overload_failover_test.go b/sdk/cliproxy/auth/conductor_stream_overload_failover_test.go
+index 61d35d0..2c04416 100644
+--- a/sdk/cliproxy/auth/conductor_stream_overload_failover_test.go
++++ b/sdk/cliproxy/auth/conductor_stream_overload_failover_test.go
+@@ -112,17 +112,15 @@ func TestExecuteStream_BootstrapOverload_SkipsConsecutiveOverloadedCredentials(t
+ 
+ 	mu.Lock()
+ 	defer mu.Unlock()
+-	if len(order) != 4 {
+-		t.Fatalf("attempted %d credentials (%v), want exactly 4", len(order), order)
++	wantOrder := []string{ids[0], ids[0], ids[0], ids[1], ids[1], ids[1], ids[2], ids[2], ids[2], ids[3]}
++	if len(order) != len(wantOrder) {
++		t.Fatalf("attempted %d credentials (%v), want %d (%v)", len(order), order, len(wantOrder), wantOrder)
+ 	}
+-	for i := 0; i < 3; i++ {
+-		if overloaded[order[i]] != true {
+-			t.Fatalf("attempt %d used %s, expected one of the overloaded credentials", i+1, order[i])
++	for i, want := range wantOrder {
++		if order[i] != want {
++			t.Fatalf("attempt %d used %s, want %s (order=%v)", i+1, order[i], want, order)
+ 		}
+ 	}
+-	if overloaded[order[3]] {
+-		t.Fatalf("final attempt used overloaded credential %s", order[3])
+-	}
+ }
+ 
+ func TestExecuteStream_BootstrapCapacity_SkipsConsecutiveOverloadedCredentials(t *testing.T) {
+@@ -167,16 +165,68 @@ func TestExecuteStream_BootstrapCapacity_SkipsConsecutiveOverloadedCredentials(t
+ 
+ 	mu.Lock()
+ 	defer mu.Unlock()
+-	if len(order) != 4 {
+-		t.Fatalf("attempted %d credentials (%v), want exactly 4", len(order), order)
++	wantOrder := []string{ids[0], ids[0], ids[0], ids[1], ids[1], ids[1], ids[2], ids[2], ids[2], ids[3]}
++	if len(order) != len(wantOrder) {
++		t.Fatalf("attempted %d credentials (%v), want %d (%v)", len(order), order, len(wantOrder), wantOrder)
++	}
++	for i, want := range wantOrder {
++		if order[i] != want {
++			t.Fatalf("attempt %d used %s, want %s (order=%v)", i+1, order[i], want, order)
++		}
++	}
++}
++
++func TestExecuteStream_BootstrapOverload_RetriesSameCredentialThenSucceeds(t *testing.T) {
++	previous := quotaCooldownDisabled.Load()
++	quotaCooldownDisabled.Store(false)
++	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
++
++	m := NewManager(nil, nil, nil)
++	m.SetRetryConfig(5, 0, 6)
++	ids := registerOverloadAuths(t, m, 2)
++
++	var mu sync.Mutex
++	var order []string
++	attempts := 0
++	m.RegisterExecutor(&customStreamMockExecutor{
++		identifier: "codex",
++		streamFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
++			mu.Lock()
++			order = append(order, auth.ID)
++			attempts++
++			n := attempts
++			mu.Unlock()
++			if n <= codexSameAuthOverloadRetries {
++				return nil, overloadStatusError()
++			}
++			return successStreamResult(), nil
++		},
++	})
++
++	result, err := m.ExecuteStream(context.Background(), []string{"codex"},
++		cliproxyexecutor.Request{Model: "gpt-5.6-terra"}, cliproxyexecutor.Options{})
++	if err != nil {
++		t.Fatalf("expected the same credential to recover after retries: %v", err)
++	}
++	if result == nil {
++		t.Fatal("expected a stream result after same-credential retry")
+ 	}
+-	for i := 0; i < 3; i++ {
+-		if atCapacity[order[i]] != true {
+-			t.Fatalf("attempt %d used %s, expected one of the at-capacity credentials", i+1, order[i])
++	for chunk := range result.Chunks {
++		if chunk.Err != nil {
++			t.Fatalf("unexpected chunk error: %v", chunk.Err)
+ 		}
+ 	}
+-	if atCapacity[order[3]] {
+-		t.Fatalf("final attempt used at-capacity credential %s", order[3])
++
++	mu.Lock()
++	defer mu.Unlock()
++	wantOrder := []string{ids[0], ids[0], ids[0]}
++	if len(order) != len(wantOrder) {
++		t.Fatalf("attempted %v, want %v", order, wantOrder)
++	}
++	for i, want := range wantOrder {
++		if order[i] != want {
++			t.Fatalf("attempt %d used %s, want %s", i+1, order[i], want)
++		}
+ 	}
+ }
+ 
+@@ -194,11 +244,13 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
+ 
+ 	var mu sync.Mutex
+ 	attempts := 0
++	seen := make(map[string]struct{})
+ 	m.RegisterExecutor(&customStreamMockExecutor{
+ 		identifier: "codex",
+-		streamFn: func(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
++		streamFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+ 			mu.Lock()
+ 			attempts++
++			seen[auth.ID] = struct{}{}
+ 			mu.Unlock()
+ 			return nil, overloadStatusError()
+ 		},
+@@ -222,9 +274,13 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
+ 		t.Fatal("expected at least one attempt")
+ 	}
+ 	// A no-wait retry round may consume the remaining two credentials after the
+-	// first four-credential sweep, but it must not exceed the available set.
+-	if attempts < 4 || attempts > 6 {
+-		t.Fatalf("attempts = %d, want between 4 and 6", attempts)
++	// first four-credential sweep, but it must not exceed the available set. Each
++	// credential may be retried codexSameAuthOverloadRetries times first.
++	if len(seen) < 4 || len(seen) > 6 {
++		t.Fatalf("distinct credentials = %d, want between 4 and 6", len(seen))
++	}
++	if maxAttempts := 6 * (1 + codexSameAuthOverloadRetries); attempts < 4 || attempts > maxAttempts {
++		t.Fatalf("attempts = %d, want between 4 and %d", attempts, maxAttempts)
+ 	}
+ 	t.Logf("total upstream attempts across retry sweeps: %d", attempts)
+ }

@@ -1,0 +1,1305 @@
+diff --git a/sdk/cliproxy/auth/codex_fallback.go b/sdk/cliproxy/auth/codex_fallback.go
+index 7df54ea..2af0450 100644
+--- a/sdk/cliproxy/auth/codex_fallback.go
++++ b/sdk/cliproxy/auth/codex_fallback.go
+@@ -1,29 +1,54 @@
+ package auth
+ 
+ import (
++	"bufio"
++	"os"
++	"strconv"
+ 	"strings"
+ 	"time"
+ )
+ 
+ func codexFallbackAllowed[Entry *Auth | *scheduledAuthMeta](pool map[string]Entry, now time.Time) bool {
++	var e authSelectionEligibility
++	setCodexLimits(&e, pool, now, nil)
++	return !e.blockCodexFallback
++}
++
++func setCodexLimits[Entry *Auth | *scheduledAuthMeta](e *authSelectionEligibility, pool map[string]Entry, now time.Time, known map[string]time.Time) {
+ 	found := false
++	e.blockCodexFallback = false
++	e.cappedCodex = nil
+ 	for _, entry := range pool {
+ 		var account *Auth
++		var until time.Time
+ 		switch value := any(entry).(type) {
+ 		case *Auth:
++			if value == nil {
++				continue
++			}
+ 			account = value
++			until = known[account.ID]
+ 		case *scheduledAuthMeta:
++			if value == nil {
++				continue
++			}
+ 			account = value.auth
++			until = value.soonestReset.codexLimit
+ 		}
+ 		if isAuthDisabled(account) || account.Provider != "codex" || account.AuthKind() == AuthKindAPIKey || codexSignedOut(account) {
+ 			continue
+ 		}
+ 		found = true
+-		if !codexAtLimit(account, now) {
+-			return false
++		if until.After(now) || codexAtLimit(account, now) {
++			if e.cappedCodex == nil {
++				e.cappedCodex = make(map[string]bool)
++			}
++			e.cappedCodex[account.ID] = true
++		} else {
++			e.blockCodexFallback = true
+ 		}
+ 	}
+-	return found
++	e.blockCodexFallback = !found || e.blockCodexFallback
+ }
+ 
+ func codexAtLimit(account *Auth, now time.Time) bool {
+@@ -48,3 +73,43 @@ func codexSignedOut(account *Auth) bool {
+ 	return account.Unavailable && account.Status == StatusError && account.NextRetryAfter.IsZero() &&
+ 		account.NextRefreshAfter.IsZero() && strings.Contains(strings.ToLower(account.StatusMessage), "unauthorized")
+ }
++
++func loadCodexLimits(path string) map[string]time.Time {
++	file, err := os.Open(path)
++	if err != nil {
++		return nil
++	}
++	defer file.Close()
++	now := time.Now()
++	limits := make(map[string]time.Time)
++	lines := bufio.NewScanner(file)
++	for lines.Scan() {
++		raw, id, ok := strings.Cut(lines.Text(), " ")
++		reset, err := strconv.ParseInt(raw, 10, 64)
++		until := time.Unix(reset, 0)
++		if ok && err == nil && strings.HasPrefix(id, "codex-") && until.After(now) && until.Sub(now) <= quotaWindowWeek+time.Minute && until.After(limits[id]) {
++			limits[id] = until
++		}
++	}
++	return limits
++}
++
++func (s *authScheduler) codexLimits(now time.Time) map[string]time.Time {
++	if s == nil {
++		return nil
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	var limits map[string]time.Time
++	if p := s.providers["codex"]; p != nil {
++		for id, entry := range p.auths {
++			if until := entry.soonestReset.codexLimit; until.After(now) {
++				if limits == nil {
++					limits = make(map[string]time.Time)
++				}
++				limits[id] = until
++			}
++		}
++	}
++	return limits
++}
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index df27fae..d702cf1 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -111,6 +111,7 @@ type credentialPolicyContextKey struct{}
+ 
+ type authSelectionEligibility struct {
+ 	blockCodexFallback        bool
++	cappedCodex               map[string]bool
+ 	decisions                 bool
+ 	requiredKind              string
+ 	credentialPolicy          string
+@@ -197,7 +198,7 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
+ 	if auth == nil {
+ 		return false
+ 	}
+-	if e.blockCodexFallback && auth.Provider == "codex" && auth.AuthKind() == AuthKindAPIKey {
++	if auth.Provider == "codex" && (e.cappedCodex[auth.ID] || (e.blockCodexFallback && auth.AuthKind() == AuthKindAPIKey)) {
+ 		return false
+ 	}
+ 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
+@@ -2685,7 +2686,10 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+ 
+ 	m.mu.RLock()
+ 	selector := m.selector
+-	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
++	if selectorUsesSoonestReset(selector) {
++		now := time.Now()
++		setCodexLimits(&eligibility, m.auths, now, m.scheduler.codexLimits(now))
++	}
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
+ 	executor, okExecutor := m.executorLocked(provider)
+ 	if !okExecutor {
+@@ -2828,7 +2832,11 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+ 		if accountingAuths != nil {
+ 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
+ 		}
+-		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, selectorAuths)
++		factAuths := selectorAuths
++		if len(affinitySnapshots) > 0 {
++			factAuths = affinitySnapshots
++		}
++		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, factAuths)
+ 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
+ 		if errPick != nil {
+ 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
+@@ -3205,7 +3213,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 
+ 	m.mu.RLock()
+ 	selector := m.selector
+-	eligibility.blockCodexFallback = selectorUsesSoonestReset(selector) && !codexFallbackAllowed(m.auths, time.Now())
++	if selectorUsesSoonestReset(selector) {
++		now := time.Now()
++		setCodexLimits(&eligibility, m.auths, now, m.scheduler.codexLimits(now))
++	}
+ 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = selectionArgForSelector(selector, model)
+ 	candidates := make([]*Auth, 0, len(m.auths))
+ 	modelKey := strings.TrimSpace(model)
+@@ -3370,7 +3381,11 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
+ 			}
+ 		}
+-		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, selectorAuths)
++		factAuths := selectorAuths
++		if len(affinitySnapshots) > 0 {
++			factAuths = affinitySnapshots
++		}
++		selectorCtx = m.withSoonestResetFactsForSelector(selectorCtx, selector, factAuths)
+ 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
+ 		if errPick != nil {
+ 			if isAuthNotFoundError(errPick) && !isUnboundKeepaliveError(errPick) {
+diff --git a/sdk/cliproxy/auth/scheduler.go b/sdk/cliproxy/auth/scheduler.go
+index f79578a..2baffa4 100644
+--- a/sdk/cliproxy/auth/scheduler.go
++++ b/sdk/cliproxy/auth/scheduler.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"net/http"
++	"os"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -44,6 +45,7 @@ type scheduledGenerationMeta struct {
+ 
+ // authScheduler keeps the incremental provider/model scheduling state used by Manager.
+ type authScheduler struct {
++	startupCodexLimits  map[string]time.Time
+ 	mu                  sync.Mutex
+ 	strategy            schedulerStrategy
+ 	weightedSelector    *WeightedRoundRobinSelector
+@@ -56,9 +58,10 @@ type authScheduler struct {
+ 
+ // providerScheduler stores auth metadata and model shards for a single provider.
+ type providerScheduler struct {
+-	providerKey string
+-	auths       map[string]*scheduledAuthMeta
+-	modelShards map[string]*modelScheduler
++	startupCodexLimits map[string]time.Time
++	providerKey        string
++	auths              map[string]*scheduledAuthMeta
++	modelShards        map[string]*modelScheduler
+ 	// soonestResetProbes records soonest-reset probe picks across this provider's shards.
+ 	soonestResetProbes soonestResetProbes
+ 	// soonestResetCursor is the last rotating soonest-reset pick across this provider's shards.
+@@ -167,6 +170,7 @@ func restoreReadyViewCursors(view *readyView, state readyViewCursorState) {
+ func newAuthScheduler(selector Selector) *authScheduler {
+ 	weighted := UnwrapWeightedRoundRobinSelector(selector)
+ 	return &authScheduler{
++		startupCodexLimits:  loadCodexLimits(os.Getenv("CPA_CODEX_LIMITS")),
+ 		strategy:            selectorStrategy(selector),
+ 		weightedSelector:    weighted,
+ 		providers:           make(map[string]*providerScheduler),
+@@ -495,7 +499,7 @@ func (s *authScheduler) pickSingleWithStrategy(ctx context.Context, provider, mo
+ 		return nil, eligibility.noCandidateError(tried, false)
+ 	}
+ 	if strategy == schedulerStrategySoonestReset && providerKey == "codex" {
+-		eligibility.blockCodexFallback = !codexFallbackAllowed(providerState.auths, time.Now())
++		setCodexLimits(&eligibility, providerState.auths, time.Now(), nil)
+ 	}
+ 	shard := providerState.ensureModelLocked(modelKey, time.Now())
+ 	if shard == nil {
+@@ -595,7 +599,7 @@ func (s *authScheduler) pickMixedWithStrategy(ctx context.Context, providers []s
+ 		strategy = s.strategy
+ 	}
+ 	if codex := s.providers["codex"]; strategy == schedulerStrategySoonestReset && codex != nil {
+-		eligibility.blockCodexFallback = !codexFallbackAllowed(codex.auths, time.Now())
++		setCodexLimits(&eligibility, codex.auths, time.Now(), nil)
+ 	}
+ 	if pinnedAuthID != "" && strategy != schedulerStrategyWeightedRoundRobin {
+ 		providerKey := s.authProviders[pinnedAuthID]
+@@ -1261,9 +1265,10 @@ func (s *authScheduler) ensureProviderLocked(providerKey string) *providerSchedu
+ 	providerState := s.providers[providerKey]
+ 	if providerState == nil {
+ 		providerState = &providerScheduler{
+-			providerKey: providerKey,
+-			auths:       make(map[string]*scheduledAuthMeta),
+-			modelShards: make(map[string]*modelScheduler),
++			startupCodexLimits: s.startupCodexLimits,
++			providerKey:        providerKey,
++			auths:              make(map[string]*scheduledAuthMeta),
++			modelShards:        make(map[string]*modelScheduler),
+ 		}
+ 		s.providers[providerKey] = providerState
+ 	}
+@@ -1335,6 +1340,9 @@ func (p *providerScheduler) upsertAuthForModelsLocked(meta *scheduledAuthMeta, t
+ 	if previous := p.auths[meta.auth.ID]; previous != nil && previous != meta {
+ 		meta.soonestReset = meta.soonestReset.carry(previous.soonestReset)
+ 	}
++	if until := p.startupCodexLimits[meta.auth.ID]; meta.soonestReset.fullSpend && until.After(meta.soonestReset.codexLimit) {
++		meta.soonestReset.codexLimit = until
++	}
+ 	p.auths[meta.auth.ID] = meta
+ 	if credentialScoped || len(targetModels) == 0 {
+ 		for modelKey, shard := range p.modelShards {
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index 52bac15..9dd9282 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -106,7 +106,10 @@ type SoonestResetSelector struct {
+ 	mu     sync.Mutex
+ 	probes soonestResetProbes
+ 	// cursor is the last rotating pick, which round-robin continues after.
+-	cursor string
++	cursor       string
++	admissions   map[admissionKey]sessionAdmission
++	admissionTTL time.Duration
++	startup      map[string]claudeSnapshot
+ }
+ 
+ type blockReason int
+@@ -1216,13 +1219,15 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
+ 
+ // IsAuthAvailableForModel reports whether auth is eligible for selection on model at now.
+ func IsAuthAvailableForModel(auth *Auth, model string, now time.Time) bool {
++	if auth != nil && auth.Provider == "codex" && auth.AuthKind() != AuthKindAPIKey && codexAtLimit(auth, now) {
++		return false
++	}
+ 	blocked, _, _ := isAuthBlockedForModel(auth, model, now)
+ 	return !blocked
+ }
+ 
+ // Pick selects the available auth whose weekly usage window resets soonest.
+ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+-	_ = opts
+ 	now := time.Now()
+ 	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
+ 	if err != nil {
+@@ -1234,9 +1239,21 @@ func (s *SoonestResetSelector) Pick(ctx context.Context, provider, model string,
+ 		return nil, soonestResetReservedError(provider, model, reservedUntil, now)
+ 	}
+ 	available = preferCodexWebsocketAuths(ctx, provider, available)
++	record := soonestResetProbeAllowed(ctx) && !isCountTokensOperationMetadata(opts.Metadata)
++	var key admissionKey
++	if record && (ctx == nil || ctx.Value(temporaryFailoverKey{}) == nil) {
++		key = admissionIdentity(opts, available[0].Provider, model)
++	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	return pickSoonestResetAuth(available, now, known, &s.probes, soonestResetProbeAllowed(ctx), &s.cursor), nil
++	if key.session != "" {
++		available = s.admit(key, available, known, now)
++	}
++	selected := pickSoonestResetAuth(available, now, known, &s.probes, record, &s.cursor)
++	if selected != nil && key.session != "" {
++		s.admissions[key] = sessionAdmission{selected.ID, now}
++	}
++	return selected, nil
+ }
+ 
+ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {
+@@ -1551,7 +1568,7 @@ func sessionAffinityTransientAuthIDsFromContext(ctx context.Context) map[string]
+ }
+ 
+ func shouldRebindSessionAffinityOnError(err *Error) bool {
+-	if err == nil || shouldSkipCredentialCooldown(err) {
++	if err == nil || shouldSkipCredentialCooldown(err) || isTransientRateLimitResultError(err) {
+ 		return false
+ 	}
+ 	if isModelSupportResultError(err) || isCloudflareChallengeResultError(err) || isInvalidGrantResultError(err) || isCreditBalanceTooLowResultError(err) {
+@@ -1857,6 +1874,11 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
+ 		subagentAffinity = *cfg.SubagentAffinity
+ 	}
+ 	rebindMode := normalizeSessionAffinityRebindOn(cfg.RebindOn)
++	if fallback, ok := cfg.Fallback.(*SoonestResetSelector); ok {
++		fallback.mu.Lock()
++		fallback.admissionTTL = cfg.TTL
++		fallback.mu.Unlock()
++	}
+ 	cache := NewSessionCache(cfg.TTL)
+ 	selector := &SessionAffinitySelector{
+ 		fallback:          cfg.Fallback,
+@@ -1996,6 +2018,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	if err != nil && !s.rebindNeverForModel(model) && !isKeepalive {
+ 		return nil, err
+ 	}
++	readyBeforePolicy := available
+ 	if _, ok := s.fallback.(*SoonestResetSelector); ok {
+ 		// Bound sessions move off a credential into its weekly reserve while another is outside it.
+ 		var reservedUntil time.Time
+@@ -2173,7 +2196,16 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		// Cached auth not available, reselect via fallback selector for even distribution
++		// A ready credential excluded by weekly reserve or priority must be replaced.
++		// Only a transient failure keeps its binding and original admission.
++		preserve := pickSchedulerAuthByID(readyBeforePolicy, cachedAuthID) == nil &&
++			s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
++		if preserve {
++			if s.keepShortWindow(ctx, availabilityCandidates, cachedAuthID, now) {
++				return nil, s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
++			}
++			ctx = context.WithValue(ctx, temporaryFailoverKey{}, true)
++		}
+ 		auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+ 		if err != nil {
+ 			return nil, err
+@@ -2185,7 +2217,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		if opts.Metadata != nil && crossAccount {
+ 			opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+ 		}
+-		if s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
++		if preserve {
+ 			// The binding stays on its credential, so this request's switch is not recorded in it.
+ 			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+ 			entry.Infof("session-affinity: cache hit but auth transiently unavailable, failover without rebinding | session=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
+@@ -2311,7 +2343,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 				entry.Infof("session-affinity: fallback cache hit but bound auth unavailable, refusing failover | session=%s fallback=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, errBound.Code, provider, model)
+ 				return nil, errBound
+ 			}
+-			if !isSubagent && !isFork && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
++			if !isSubagent && !isFork && pickSchedulerAuthByID(readyBeforePolicy, cachedAuthID) == nil && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, cachedAuthID, now) {
++				if s.keepShortWindow(ctx, availabilityCandidates, cachedAuthID, now) {
++					return nil, s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
++				}
++				ctx = context.WithValue(ctx, temporaryFailoverKey{}, true)
+ 				auth, err := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+ 				if err != nil {
+ 					return nil, err
+@@ -2685,6 +2721,14 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 	if errAvailable != nil && !s.rebindNeverForModel(model) && !isKeepalive {
+ 		return nil, true, errAvailable
+ 	}
++	readyBeforePolicy := available
++	if _, ok := s.fallback.(*SoonestResetSelector); ok && len(available) > 0 {
++		var until time.Time
++		available, until = soonestResetUnreserved(available, soonestResetFactsFromContext(ctx), now)
++		if len(available) == 0 {
++			return nil, true, soonestResetReservedError(provider, model, until, now)
++		}
++	}
+ 	// Same tier rule as Pick: an LCP match on a lower-priority credential is not reused.
+ 	if !anyAntigravityAuth(available) {
+ 		available = highestPriorityAuths(available)
+@@ -2890,7 +2934,11 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
+ 		} else if match.PreviousAuthID != "" {
+ 			failedOverFromAuthID = match.PreviousAuthID
+ 		}
+-		if !match.IsFork && match.AuthID != "" && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, match.AuthID, now) {
++		if !match.IsFork && match.AuthID != "" && pickSchedulerAuthByID(readyBeforePolicy, match.AuthID) == nil && s.shouldPreserveBindingWhenUnavailable(ctx, availabilityCandidates, model, opts, match.AuthID, now) {
++			if s.keepShortWindow(ctx, availabilityCandidates, match.AuthID, now) {
++				return nil, true, s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, match.AuthID, now)
++			}
++			ctx = context.WithValue(ctx, temporaryFailoverKey{}, true)
+ 			preservedAuthID = match.AuthID
+ 		}
+ 	}
+diff --git a/sdk/cliproxy/auth/selector_weighted.go b/sdk/cliproxy/auth/selector_weighted.go
+index 1a1823b..77f719b 100644
+--- a/sdk/cliproxy/auth/selector_weighted.go
++++ b/sdk/cliproxy/auth/selector_weighted.go
+@@ -42,6 +42,9 @@ func (s *SessionAffinitySelector) pickWithAffinityReservation(ctx context.Contex
+ 	weighted, ok := s.fallback.(*WeightedRoundRobinSelector)
+ 	if !ok {
+ 		if bound != nil {
++			if reset, ok := s.fallback.(*SoonestResetSelector); ok && soonestResetProbeAllowed(ctx) {
++				reset.touchAdmission(opts, bound, model)
++			}
+ 			return bound, nil
+ 		}
+ 		return s.fallback.Pick(ctx, provider, model, opts, auths)
+diff --git a/sdk/cliproxy/auth/session_admission.go b/sdk/cliproxy/auth/session_admission.go
+new file mode 100644
+index 0000000..2caea7c
+--- /dev/null
++++ b/sdk/cliproxy/auth/session_admission.go
+@@ -0,0 +1,171 @@
++package auth
++
++import (
++	"context"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++// Temporary retries still rotate and probe, but do not move the session allocation.
++type temporaryFailoverKey struct{}
++
++type admissionKey struct {
++	provider, caller, model, session string
++}
++
++type sessionAdmission struct {
++	authID   string
++	lastUsed time.Time
++}
++
++func admissionIdentity(opts cliproxyexecutor.Options, provider, model string) admissionKey {
++	provider = canonicalSchedulingProvider(provider)
++	if provider != "claude" && provider != "codex" {
++		return admissionKey{}
++	}
++	id := sessionMetadataString(opts.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
++	if id == "" {
++		id = CanonicalSessionID(opts.Headers, opts.OriginalRequest, opts.Metadata)
++	}
++	return admissionKey{provider, sessionMetadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey), canonicalModelKey(model), id}
++}
++
++// Refresh the idle timeout on cache hits without charging another admission.
++func (s *SoonestResetSelector) touchAdmission(opts cliproxyexecutor.Options, bound *Auth, model string) {
++	key := admissionIdentity(opts, bound.Provider, model)
++	if key.session == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if a, ok := s.admissions[key]; ok && a.authID == bound.ID {
++		a.lastUsed = time.Now()
++		s.admissions[key] = a
++	}
++}
++
++type admissionWindow struct {
++	reset, observed time.Time
++	used            float64
++	baselineAt      time.Time
++	baselineUsed    float64
++	nextAt          time.Time
++	nextUsed        float64
++}
++
++// Keep a five-to-ten minute sample even when successive requests report the same
++// rounded percentage. Never carry consumption across a reset.
++func (w admissionWindow) withHistory(prev admissionWindow) admissionWindow {
++	if !w.observed.After(prev.observed) {
++		return prev
++	}
++	if w.used < prev.used || w.observed.Sub(prev.observed) > 10*time.Minute {
++		return w
++	}
++	w.baselineAt, w.baselineUsed = prev.baselineAt, prev.baselineUsed
++	w.nextAt, w.nextUsed = prev.nextAt, prev.nextUsed
++	if w.baselineAt.IsZero() {
++		w.baselineAt, w.baselineUsed = prev.observed, prev.used
++	}
++	if !w.nextAt.IsZero() && w.observed.Sub(w.nextAt) >= 5*time.Minute {
++		w.baselineAt, w.baselineUsed = w.nextAt, w.nextUsed
++		w.nextAt = time.Time{}
++	}
++	if w.nextAt.IsZero() && w.observed.Sub(w.baselineAt) >= 5*time.Minute {
++		w.nextAt, w.nextUsed = w.observed, w.used
++	}
++	return w
++}
++
++// A weekly-only account can absorb a burst. A five-hour seat gets one share
++// at its normal pace, more when it needs to catch up to spend 100% by reset.
++// If existing sessions are already spending fast enough, spill new work.
++func (w admissionWindow) weight(now time.Time) float64 {
++	if !w.reset.After(now) {
++		return 1
++	}
++	remaining := max(0, 1-w.used)
++	rate := remaining / w.reset.Sub(now).Hours()
++	if !w.baselineAt.IsZero() && w.observed.Sub(w.baselineAt) >= 5*time.Minute && now.Sub(w.observed) < 5*time.Minute {
++		if (w.used-w.baselineUsed)/now.Sub(w.baselineAt).Hours() >= rate {
++			return 0
++		}
++	}
++	return 5 * rate
++}
++
++// Called under s.mu on affinity misses. The manager uses "mixed" for both
++// providers. Only bindings to the actual eligible IDs belong in the denominator.
++func (s *SoonestResetSelector) admit(key admissionKey, pool []*Auth, known map[string]soonestResetFacts, now time.Time) []*Auth {
++	if s.admissions == nil {
++		s.admissions = make(map[admissionKey]sessionAdmission)
++	}
++	ttl := s.admissionTTL
++	if ttl <= 0 {
++		ttl = time.Hour
++	}
++	counts := make(map[string]int)
++	for k, a := range s.admissions {
++		if now.Sub(a.lastUsed) >= ttl || k == key {
++			delete(s.admissions, k)
++			continue
++		}
++		if k.provider == key.provider {
++			counts[a.authID]++
++		}
++	}
++	if len(pool) < 2 {
++		return pool
++	}
++	shortWeights := make(map[string]float64, len(pool))
++	total, sum := 0, 0.0
++	var usable []*Auth
++	for _, a := range pool {
++		f, ok := known[a.ID]
++		if !ok {
++			f = soonestResetFactsFor(a)
++		}
++		if !f.subscription || canonicalSchedulingProvider(a.Provider) != key.provider {
++			return pool
++		}
++		if f.exhaustedUntil.After(now) {
++			continue
++		}
++		usable = append(usable, a)
++		if f.rank(now, s.probes.pending(a.ID, now)).class == soonestResetClassProbe {
++			return pool
++		}
++		weight := f.short.weight(now)
++		if f.short.reset.After(now) {
++			shortWeights[a.ID] = weight
++		}
++		total += counts[a.ID]
++		sum += weight
++	}
++	if len(usable) < 2 || sum <= 0 || len(shortWeights) == 0 {
++		return pool
++	}
++	var admitted []*Auth
++	for _, a := range usable {
++		// Weekly-only accounts keep their normal reset order and take all overflow.
++		if weight, limited := shortWeights[a.ID]; !limited || float64(counts[a.ID])*sum < float64(total+1)*weight {
++			admitted = append(admitted, a)
++		}
++	}
++	if len(admitted) == 0 {
++		return usable
++	}
++	return admitted
++}
++
++func (s *SessionAffinitySelector) keepShortWindow(ctx context.Context, candidates []*Auth, id string, now time.Time) bool {
++	if _, ok := s.fallback.(*SoonestResetSelector); !ok {
++		return false
++	}
++	f, ok := soonestResetFactsFromContext(ctx)[id]
++	if !ok {
++		f = soonestResetFactsFor(pickSchedulerAuthByID(candidates, id))
++	}
++	return f.short.reset.After(now) && f.short.used < 1 && !f.exhaustedUntil.After(now) && f.reserveTier(now) == soonestResetTierUsable
++}
+diff --git a/sdk/cliproxy/auth/session_admission_test.go b/sdk/cliproxy/auth/session_admission_test.go
+new file mode 100644
+index 0000000..964fcef
+--- /dev/null
++++ b/sdk/cliproxy/auth/session_admission_test.go
+@@ -0,0 +1,478 @@
++package auth
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"os"
++	"strconv"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func TestSoonestResetSessionAdmissionBalancesNewSessions(t *testing.T) {
++	now := time.Now()
++	accounts := []*Auth{
++		claudeSubscription("claude-a", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(time.Hour))),
++		claudeSubscription("claude-b", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(24*time.Hour))),
++		claudeSubscription("claude-c", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(48*time.Hour))),
++		claudeSubscription("claude-d", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(72*time.Hour))),
++	}
++	selector := &SoonestResetSelector{}
++	seen := make(map[string]int)
++	for index := 0; index < 8; index++ {
++		opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-ID": []string{"new-session-" + strconv.Itoa(index)}}}
++		picked, errPick := selector.Pick(context.Background(), "claude", "", opts, accounts)
++		if errPick != nil {
++			t.Fatal(errPick)
++		}
++		seen[picked.ID]++
++	}
++	for _, account := range accounts {
++		if seen[account.ID] != 2 {
++			t.Fatalf("new sessions should be admitted evenly, got %v", seen)
++		}
++	}
++}
++
++func TestSoonestResetSessionAdmissionLeavesSingleCandidateAlone(t *testing.T) {
++	now := time.Now()
++	account := claudeSubscription("claude-only", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(time.Hour)))
++	selector := &SoonestResetSelector{}
++	for index := 0; index < 3; index++ {
++		opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-ID": []string{"single-" + strconv.Itoa(index)}}}
++		picked, errPick := selector.Pick(context.Background(), "claude", "", opts, []*Auth{account})
++		if errPick != nil || picked != account {
++			t.Fatalf("single candidate pick = %v, %v", picked, errPick)
++		}
++	}
++}
++
++func TestSoonestResetSessionAdmissionDoesNotTrackRequestsWithoutSession(t *testing.T) {
++	now := time.Now()
++	accounts := []*Auth{
++		claudeSubscription("claude-a", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(time.Hour))),
++		claudeSubscription("claude-b", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(24*time.Hour))),
++	}
++	selector := &SoonestResetSelector{}
++	for range 3 {
++		picked, errPick := selector.Pick(context.Background(), "claude", "", cliproxyexecutor.Options{}, accounts)
++		if errPick != nil || picked == nil {
++			t.Fatalf("unbound pick = %v, %v", picked, errPick)
++		}
++	}
++	if len(selector.admissions) != 0 {
++		t.Fatalf("unbound requests should not consume admission slots: assignments=%v", selector.admissions)
++	}
++}
++
++func TestSoonestResetSessionAdmissionKeepsAffinityCacheHitsPinned(t *testing.T) {
++	now := time.Now()
++	accounts := []*Auth{
++		claudeSubscription("claude-a", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(time.Hour))),
++		claudeSubscription("claude-b", now.Add(-time.Minute), claudeWeeklySignals(now, now.Add(24*time.Hour))),
++	}
++	fallback := &SoonestResetSelector{}
++	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: fallback, TTL: time.Hour})
++	t.Cleanup(selector.Stop)
++	opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-ID": []string{"pinned-session"}}}
++	first, errPick := selector.Pick(context.Background(), "claude", "", opts, accounts)
++	if errPick != nil {
++		t.Fatal(errPick)
++	}
++	second, errPick := selector.Pick(context.Background(), "claude", "", opts, accounts)
++	if errPick != nil {
++		t.Fatal(errPick)
++	}
++	if first != second {
++		t.Fatalf("cache hit moved session from %s to %s", first.ID, second.ID)
++	}
++	if got := len(fallback.admissions); got != 1 {
++		t.Fatalf("cache hit should not consume another admission slot, got %d", got)
++	}
++}
++
++func admissionOptions(id string) cliproxyexecutor.Options {
++	return cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {id}}}
++}
++
++func TestSessionAdmissionRestartMixed(t *testing.T) {
++	now := time.Now()
++	path := t.TempDir() + "/snapshots.jsonl"
++	var accounts []*Auth
++	var rows string
++	var ids []string
++	for _, seat := range []struct {
++		id          string
++		used, hours int
++	}{
++		{"later", 54, 125}, {"reserved1", 98, 108}, {"soon", 29, 46}, {"reserved2", 98, 38},
++	} {
++		ids = append(ids, seat.id)
++		a := withWeeklyReserve(claudeSubscription(seat.id, time.Time{}, nil), 2)
++		a.Metadata["email"] = seat.id
++		accounts = append(accounts, a)
++		short := ""
++		if seat.id == "soon" {
++			short = fmt.Sprintf(`,"five_util":10,"five_reset":%d`, now.Add(220*time.Minute).Unix())
++		}
++		rows += fmt.Sprintf(`{"email":"%s","t":%d,"util":%d,"reset":%d%s}`+"\n",
++			seat.id, now.Unix(), seat.used, now.Add(time.Duration(seat.hours)*time.Hour).Unix(), short)
++	}
++	if err := os.WriteFile(path, []byte(rows+"{"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	reset := NewSoonestResetSelector(path)
++	affinity := NewSessionAffinitySelector(reset)
++	t.Cleanup(affinity.Stop)
++	manager := NewManager(nil, affinity, nil)
++	manager.RegisterExecutor(&soonestResetQuotaExecutor{})
++	const model = "restart-mixed-test"
++	registerSoonestResetModels(t, "claude", ids, model)
++	for _, a := range accounts {
++		if _, err := manager.Register(context.Background(), a); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i := range 6 {
++		if _, err := affinity.Pick(context.Background(), "mixed", "codex-model", admissionOptions(strconv.Itoa(i)), []*Auth{codexSeat("seat", now, "10", time.Hour)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	seen := map[string]int{}
++	for i := range 8 {
++		opts := admissionOptions(strconv.Itoa(i))
++		picked, _, _, err := manager.pickNextMixed(context.Background(), []string{"claude"}, model, opts, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		seen[picked.ID]++
++		if i == 0 && picked.ID != "soon" {
++			t.Fatalf("first pick %s", picked.ID)
++		}
++	}
++	if seen["soon"] != 5 || seen["later"] != 3 {
++		t.Fatalf("restart got %v", seen)
++	}
++	facts := map[string]soonestResetFacts{"soon": soonestResetFactsFor(claudeSubscription("soon", now, claudeWeeklyUsedSignals(now, now.Add(time.Hour), .77)))}
++	reset.seedClaudeQuota(accounts, facts, now)
++	if facts["soon"].weeklyUsed != .77 {
++		t.Fatal("snapshot overwrote live usage")
++	}
++}
++
++func TestAdmissionPaceAndRecovery(t *testing.T) {
++	now := time.Now()
++	short := claudeSubscription("short", now, claudeWeeklySignals(now, now.Add(48*time.Hour)))
++	weekly := claudeSubscription("weekly", now, map[string]string{"Anthropic-Ratelimit-Unified-7d-Reset": epochSignal(now.Add(96 * time.Hour))})
++	pool := []*Auth{short, weekly}
++	reset := &SoonestResetSelector{}
++	affinity := NewSessionAffinitySelector(reset)
++	t.Cleanup(affinity.Stop)
++	pick := func(ctx context.Context, id, want string) {
++		t.Helper()
++		got, err := affinity.Pick(ctx, "mixed", "model", admissionOptions(id), pool)
++		if err != nil || got.ID != want {
++			t.Fatalf("pick %s got %v, %v want %s", id, got, err, want)
++		}
++	}
++	pick(context.Background(), "sticky", "short")
++	earlier := short.Clone()
++	earlier.Quota.ObservedAt = now.Add(-5 * time.Minute)
++	earlier.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Utilization"] = "0"
++	f := soonestResetFactsFor(short).carry(soonestResetFactsFor(earlier))
++	fast := withSoonestResetFacts(context.Background(), map[string]soonestResetFacts{"short": f})
++	pick(fast, "sticky", "short")
++	pick(fast, "overflow", "weekly")
++	pick(context.Background(), "recovered", "short")
++	w := admissionWindow{used: .8, reset: now.Add(4 * time.Hour)}
++	if w.weight(now) >= 1 || w.weight(now.Add(230*time.Minute)) <= 1 {
++		t.Fatal("remaining capacity must get more urgent near reset")
++	}
++}
++
++func TestAdmissionCodexExhaustionAndTokenCounts(t *testing.T) {
++	now := time.Now()
++	capped := codexSeat("capped", now, "0", time.Hour)
++	capped.Quota.Signals["X-Codex-Secondary-Used-Percent"] = "100"
++	pool := []*Auth{capped, codexSeat("seat", now, "20", 4*time.Hour), codexWeeklyOnly("weekly", now, "40", 48*time.Hour)}
++	s := &SoonestResetSelector{}
++	ctx := context.Background()
++	for i := range 10 {
++		opts := admissionOptions(strconv.Itoa(i))
++		if _, err := s.Pick(withoutSoonestResetProbe(ctx), "mixed", "model", opts, pool); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if len(s.admissions) != 0 {
++		t.Fatal("read-only selections consumed slots")
++	}
++	seen := map[string]int{}
++	for i := range 10 {
++		picked, err := s.Pick(ctx, "mixed", "model", admissionOptions(strconv.Itoa(i)), pool)
++		if err != nil {
++			t.Fatal(err)
++		}
++		seen[picked.ID]++
++	}
++	if seen["capped"] != 0 || seen["seat"] == 0 || seen["weekly"] == 0 {
++		t.Fatalf("distribution %v", seen)
++	}
++}
++
++func TestSessionAdmissionWeeklyPriorityAndPoolChanges(t *testing.T) {
++	now := time.Now()
++	early := claudeSubscription("early", now, map[string]string{"Anthropic-Ratelimit-Unified-7d-Reset": epochSignal(now.Add(24 * time.Hour))})
++	late := claudeSubscription("late", now, map[string]string{"Anthropic-Ratelimit-Unified-7d-Reset": epochSignal(now.Add(48 * time.Hour))})
++	s := &SoonestResetSelector{}
++	for i := range 8 {
++		got, err := s.Pick(context.Background(), "mixed", "m", admissionOptions(strconv.Itoa(i)), []*Auth{early, late})
++		if err != nil || got != early {
++			t.Fatalf("weekly-only pick %v %v", got, err)
++		}
++	}
++	short := claudeSubscription("short", now, claudeWeeklySignals(now, now.Add(12*time.Hour)))
++	// 90% left with 4h to go earns just over one share. The eight sessions
++	// on the now-ineligible account must not increase that allowance.
++	short.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Reset"] = epochSignal(now.Add(4 * time.Hour))
++	for i, want := range []*Auth{short, short, late} {
++		got, err := s.Pick(context.Background(), "mixed", "m", admissionOptions("new"+strconv.Itoa(i)), []*Auth{short, late})
++		if err != nil || got != want {
++			t.Fatalf("pool change pick %d = %v %v", i, got, err)
++		}
++	}
++}
++
++func TestAdmissionObservationHistory(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	var f soonestResetFacts
++	for i := range 17 {
++		at := now.Add(time.Duration(i) * time.Minute)
++		signals := claudeWeeklySignals(now, now.Add(48*time.Hour))
++		signals["Anthropic-Ratelimit-Unified-5h-Reset"] = epochSignal(now.Add(4*time.Hour + time.Duration(i%2)*time.Second))
++		signals["Anthropic-Ratelimit-Unified-5h-Utilization"] = strconv.FormatFloat(.1+float64(i)*.01, 'f', 2, 64)
++		f = soonestResetFactsFor(claudeSubscription("short", at, signals)).carry(f)
++		if i >= 5 && f.short.weight(at) != 0 {
++			t.Fatalf("lost recent usage at minute %d", i)
++		}
++	}
++	if f.short.weight(now.Add(22*time.Minute)) <= 0 {
++		t.Fatal("old burst still blocking new sessions")
++	}
++	next := soonestResetFactsFor(claudeSubscription("short", now.Add(4*time.Hour), claudeWeeklySignals(now.Add(4*time.Hour), now.Add(48*time.Hour)))).carry(f)
++	if !next.short.baselineAt.IsZero() {
++		t.Fatal("sample from previous window carried across reset")
++	}
++}
++
++func TestAdmissionIgnoresStaleSnapshots(t *testing.T) {
++	path := t.TempDir() + "/snapshots.jsonl"
++	if len(NewSoonestResetSelector(path).startup) != 0 {
++		t.Fatal("missing file provided startup facts")
++	}
++	now := time.Now()
++	row := fmt.Sprintf(`{"email":"test","t":%d,"util":98,"reset":%d}`, now.Add(-16*time.Minute).Unix(), now.Add(time.Hour).Unix())
++	if err := os.WriteFile(path, []byte(row), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if len(NewSoonestResetSelector(path).startup) != 0 {
++		t.Fatal("stale snapshot provided startup facts")
++	}
++}
++
++func TestCodexAdmissionRetriesBoundSeatUntilExhaustion(t *testing.T) {
++	ctx := context.Background()
++	const model = "codex-admission-recovery"
++	now := time.Now()
++	reset := &SoonestResetSelector{}
++	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
++		Fallback: reset, RebindOn: SessionAffinityRebindOnQuota,
++	})
++	t.Cleanup(affinity.Stop)
++	manager := NewManager(nil, affinity, nil)
++	manager.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
++	registerSoonestResetModels(t, "codex", []string{"seat-a", "seat-b"}, model)
++	for _, id := range []string{"seat-a", "seat-b"} {
++		if _, err := manager.Register(WithSkipPersist(ctx), codexSeat(id, now, "10", 3*time.Hour)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	opts := admissionOptions("codex-sticky")
++	opts.Metadata = map[string]any{}
++	pick := func(want string) {
++		t.Helper()
++		auth, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, opts, nil)
++		if err != nil || auth == nil || auth.ID != want {
++			t.Fatalf("want %s, got %v, %v", want, auth, err)
++		}
++	}
++	result := func(id string, err *Error) {
++		manager.MarkResult(ctx, Result{AuthID: id, Provider: "codex", Model: model, Options: opts, Success: err == nil, Error: err})
++	}
++	pick("seat-a")
++	result("seat-a", nil)
++	key := admissionIdentity(opts, "codex", model)
++	if got, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, opts, map[string]struct{}{"seat-a": {}}); got != nil || !isSessionAffinityRetryError(err) {
++		t.Fatalf("retry switched accounts: %v %v", got, err)
++	}
++	for _, failure := range []*Error{{HTTPStatus: 503, Message: "server_is_overloaded"}, {HTTPStatus: 429, Code: ErrorCodeTransientRateLimit, Message: "turn limit"}} {
++		result("seat-a", failure)
++		got, _, _, err := manager.pickNextMixed(ctx, []string{"codex"}, model, opts, nil)
++		if got != nil || !isSessionAffinityRetryError(err) {
++			t.Fatalf("temporary %v switched accounts: %v %v", failure, got, err)
++		}
++		if reset.admissions[key].authID != "seat-a" {
++			t.Fatal("temporary retry moved admission")
++		}
++		expireSessionAffinityPriorityModelCooldown(t, manager, "seat-a", model)
++		pick("seat-a")
++		result("seat-a", nil)
++	}
++	result("seat-a", &Error{HTTPStatus: 429, Message: "quota"})
++	pick("seat-b")
++	result("seat-b", nil)
++	expireSessionAffinityPriorityModelCooldown(t, manager, "seat-a", model)
++	pick("seat-b")
++	if got := reset.admissions[key].authID; got != "seat-b" {
++		t.Errorf("quota rebind left admission on %q", got)
++	}
++}
++
++func TestAdmissionWeeklyReserveStillRebinds(t *testing.T) {
++	now := time.Now()
++	first := withWeeklyReserve(claudeSubscription("first", now, claudeWeeklyUsedSignals(now, now.Add(24*time.Hour), .5)), 2)
++	later := claudeSubscription("later", now, claudeWeeklyUsedSignals(now, now.Add(48*time.Hour), .3))
++	s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &SoonestResetSelector{}, RebindOn: SessionAffinityRebindOnQuota})
++	t.Cleanup(s.Stop)
++	opts := admissionOptions("reserve")
++	for i, want := range []*Auth{first, later, later} {
++		if i == 1 {
++			first.Quota.Signals = claudeWeeklyUsedSignals(now, now.Add(24*time.Hour), .98)
++		}
++		if i == 2 {
++			first.Quota.Signals = claudeWeeklyUsedSignals(now, now.Add(24*time.Hour), .5)
++		}
++		got, err := s.Pick(context.Background(), "mixed", "model", opts, []*Auth{first, later})
++		if err != nil || got != want {
++			t.Fatalf("pick %d got %v, %v, want %s", i, got, err, want.ID)
++		}
++	}
++}
++
++func TestCodexLimitOverridesAffinity(t *testing.T) {
++	for _, window := range []string{"Primary", "Secondary"} {
++		t.Run(window, func(t *testing.T) {
++			now := time.Now()
++			ctx := context.Background()
++			seat := codexSeat("seat", now, "0", time.Hour)
++			seat.Quota.Signals["X-Codex-Credits-Has-Credits"] = "true"
++			other := codexWeeklyOnly("other", now, "6", 4*24*time.Hour)
++			s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &SoonestResetSelector{}, RebindOn: SessionAffinityRebindOnQuota})
++			t.Cleanup(s.Stop)
++			pick := func(session, want string) {
++				t.Helper()
++				got, err := s.Pick(ctx, "mixed", "model", admissionOptions(session), []*Auth{seat, other})
++				if err != nil || got == nil || got.ID != want {
++					t.Fatalf("session %s expected %s, error %v", session, want, err)
++				}
++			}
++			pick("bound", "seat")
++			seat.Quota.Signals["X-Codex-"+window+"-Used-Percent"] = "99.9"
++			pick("bound", "seat")
++			seat.Quota.Signals["X-Codex-"+window+"-Used-Percent"] = "100"
++			if IsAuthAvailableForModel(seat, "model", now) {
++				t.Fatal("websocket retained an exhausted credential")
++			}
++			pick("bound", "other")
++			pick("new", "other")
++			seat.Quota.Signals["X-Codex-"+window+"-Reset-At"] = epochSignal(now.Add(-time.Minute))
++			pick("bound", "other")
++			pick("reset", "seat")
++		})
++	}
++}
++
++func TestCodexLimitsAfterRestart(t *testing.T) {
++	now := time.Now()
++	path := t.TempDir() + "/limits"
++	t.Setenv("CPA_CODEX_LIMITS", path)
++	limits := fmt.Sprintf("%d codex-week\n%d codex-week\n%d codex-short\n%d codex-pro\ninvalid\n", now.Add(72*time.Hour).Unix(), now.Add(-time.Hour).Unix(), now.Add(time.Hour).Unix(), now.Add(-time.Second).Unix())
++	if err := os.WriteFile(path, []byte(limits), 0600); err != nil {
++		t.Fatal(err)
++	}
++	for _, sticky := range []bool{false, true} {
++		for _, allCapped := range []bool{false, true} {
++			var selector Selector = &SoonestResetSelector{}
++			if sticky {
++				s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: selector, RebindOn: SessionAffinityRebindOnQuota})
++				t.Cleanup(s.Stop)
++				selector = s
++			}
++			m := NewManager(nil, selector, nil)
++			m.RegisterExecutor(schedulerTestExecutor{provider: "codex"})
++			model := fmt.Sprintf("restart-%t-%t", sticky, allCapped)
++			registerSoonestResetModels(t, "codex", []string{"codex-week", "codex-short", "codex-pro", "paid"}, model)
++			used, want := "6", "codex-pro"
++			if allCapped {
++				used, want = "100", "paid"
++			}
++			ctx := context.Background()
++			for _, a := range []*Auth{
++				codexSubscription("codex-week", time.Time{}, nil),
++				codexSubscription("codex-short", time.Time{}, nil),
++				codexWeeklyOnly("codex-pro", now, used, 48*time.Hour),
++				{ID: "paid", Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey, "priority": "-10"}},
++			} {
++				if _, err := m.Register(WithSkipPersist(ctx), a); err != nil {
++					t.Fatal(err)
++				}
++			}
++			for i := range 10 {
++				picked, _, _, err := m.pickNextMixed(ctx, []string{"codex"}, model, admissionOptions(strconv.Itoa(i)), nil)
++				if err != nil || picked == nil || picked.ID != want {
++					t.Fatalf("%s pick %d want %s, error %v", model, i, want, err)
++				}
++			}
++			if !allCapped {
++				picked, _, _, _ := m.pickNextMixed(ctx, []string{"codex"}, model, admissionOptions("retry"), map[string]struct{}{"codex-pro": {}})
++				if picked != nil {
++					t.Fatalf("retry leaked onto %s", picked.ID)
++				}
++			}
++		}
++	}
++}
++
++func TestClaudePinnedUntilShortWindowEnds(t *testing.T) {
++	now := time.Now()
++	a := withWeeklyReserve(claudeSubscription("a", now, claudeWeeklyUsedSignals(now, now.Add(24*time.Hour), .97)), 2)
++	b := claudeSubscription("b", now, claudeWeeklyUsedSignals(now, now.Add(48*time.Hour), .4))
++	s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &SoonestResetSelector{}, RebindOn: SessionAffinityRebindOnQuota})
++	t.Cleanup(s.Stop)
++	pick := func(session, usage string, want *Auth) {
++		t.Helper()
++		a.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Utilization"] = usage
++		got, err := s.Pick(context.Background(), "mixed", "model", admissionOptions(session), []*Auth{a, b})
++		if err != nil || got != want {
++			t.Fatalf("session %s usage %s wanted %s, err=%v", session, usage, want.ID, err)
++		}
++	}
++	pick("existing", "0.01", a)
++	pick("new", "0.999", b)
++	pick("existing", "0.999", a)
++	pick("existing", "1", b)
++}
++
++func TestAdmissionPartialQuotaKeepsShortWindow(t *testing.T) {
++	now := time.Now()
++	for _, used := range []string{"99.9", "100"} {
++		a := codexSeat("seat", now, used, time.Hour)
++		prev := soonestResetFactsFor(a)
++		next := soonestResetFactsFor(codexWeeklyOnly("seat", now, "20", 48*time.Hour)).carry(prev)
++		if next.short != prev.short || next.exhaustedUntil.After(now) != (used == "100") {
++			t.Fatalf("lost short window at %s%%", used)
++		}
++	}
++}
+diff --git a/sdk/cliproxy/auth/session_startup.go b/sdk/cliproxy/auth/session_startup.go
+new file mode 100644
+index 0000000..42c3b46
+--- /dev/null
++++ b/sdk/cliproxy/auth/session_startup.go
+@@ -0,0 +1,92 @@
++package auth
++
++import (
++	"bufio"
++	"encoding/json"
++	"io"
++	"math"
++	"os"
++	"strings"
++	"time"
++)
++
++// claude-status polls every five minutes. Read only the tail, once at startup.
++// A missing file, partial last line or stale observation falls back to probing.
++type claudeSnapshot struct {
++	Email     string
++	T         float64
++	Util      *float64
++	Reset     float64
++	FiveUtil  *float64 `json:"five_util"`
++	FiveReset float64  `json:"five_reset"`
++}
++
++// NewSoonestResetSelector loads optional recent Claude quota observations.
++func NewSoonestResetSelector(snapshotPath string) *SoonestResetSelector {
++	s := &SoonestResetSelector{}
++	if snapshotPath == "" {
++		return s
++	}
++	file, err := os.Open(snapshotPath)
++	if err != nil {
++		return s
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || !info.Mode().IsRegular() {
++		return s
++	}
++	const size = 256 << 10
++	lines := bufio.NewScanner(io.NewSectionReader(file, max(0, info.Size()-size), size))
++	s.startup = make(map[string]claudeSnapshot)
++	now := time.Now()
++	for lines.Scan() {
++		var row claudeSnapshot
++		if json.Unmarshal(lines.Bytes(), &row) != nil || row.Email == "" || row.Util == nil || *row.Util < 0 || *row.Util > 100 {
++			continue
++		}
++		email := strings.ToLower(row.Email)
++		if row.T > float64(now.Unix()+1) || row.T < float64(now.Add(-15*time.Minute).Unix()) || row.T <= s.startup[email].T {
++			continue
++		}
++		s.startup[email] = row
++	}
++	return s
++}
++
++// Seed only the request's scheduling facts. The first real quota response takes
++// precedence. No OAuth files or live provider state are modified.
++func (s *SoonestResetSelector) seedClaudeQuota(auths []*Auth, facts map[string]soonestResetFacts, now time.Time) {
++	if len(s.startup) == 0 || facts == nil {
++		return
++	}
++	for _, a := range auths {
++		if a == nil || a.Provider != "claude" {
++			continue
++		}
++		f, ok := facts[a.ID]
++		if !ok || !f.subscription || f.windowed {
++			continue
++		}
++		email, _ := a.Metadata["email"].(string)
++		row, ok := s.startup[strings.ToLower(email)]
++		if !ok {
++			continue
++		}
++		observed := time.Unix(int64(row.T), 0)
++		reset := time.Unix(int64(math.Round(row.Reset)), 0)
++		if !reset.After(now) || reset.Sub(observed) > quotaWindowWeek+time.Minute {
++			continue
++		}
++		f.windowed, f.learnable = true, false
++		f.weeklyReset, f.weeklyUsed, f.hasWeeklyUsed = reset, *row.Util/100, true
++		short := time.Unix(int64(math.Round(row.FiveReset)), 0)
++		if row.FiveUtil != nil && *row.FiveUtil >= 0 && *row.FiveUtil <= 100 && short.After(now) && short.Sub(observed) <= 5*time.Hour+time.Minute {
++			f.short = admissionWindow{reset: short, observed: observed, used: *row.FiveUtil / 100}
++			if f.short.used >= 1 && short.After(f.exhaustedUntil) {
++				f.exhaustedUntil = short
++			}
++		}
++		facts[a.ID] = f
++	}
++}
+diff --git a/sdk/cliproxy/auth/soonest_reset.go b/sdk/cliproxy/auth/soonest_reset.go
+index d595b25..f3dbe7c 100644
+--- a/sdk/cliproxy/auth/soonest_reset.go
++++ b/sdk/cliproxy/auth/soonest_reset.go
+@@ -60,6 +60,8 @@ const (
+ 
+ // soonestResetFacts is what a credential's quota snapshot says, independent of the clock.
+ type soonestResetFacts struct {
++	// Keep Claude short-window measurements separate from Codex rotation.
++	short     admissionWindow
+ 	fiveReset time.Time
+ 	// subscription reports that a request can teach the weekly reset: Claude and Codex
+ 	// subscription responses carry it in quota headers.
+@@ -80,7 +82,8 @@ type soonestResetFacts struct {
+ 	reserveFraction float64
+ 	// fullSpend reports a Codex subscription, which keeps no weekly reserve or floor: every
+ 	// last percent is spendable, and a window counts as out only once it is used up.
+-	fullSpend bool
++	fullSpend  bool
++	codexLimit time.Time
+ }
+ 
+ // soonestResetRank orders credentials for the soonest-reset strategy.
+@@ -109,6 +112,11 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 	weekly, hasWeekly, windows := quotaWindowsFor(provider, auth.Quota)
+ 	facts := soonestResetFacts{subscription: soonestResetSubscription(provider, auth), reserveFraction: soonestResetReserveFractionFor(auth)}
+ 	facts.fullSpend = provider == "codex" && facts.subscription
++	for _, w := range windows {
++		if facts.subscription && w.length == 5*time.Hour && w.hasUsed && w.reset.After(observedAt) {
++			facts.short = admissionWindow{reset: w.reset, used: w.used, observed: observedAt}
++		}
++	}
+ 	if provider == "codex" && !observedAt.IsZero() && facts.subscription {
+ 		signals := auth.Quota.Signals
+ 		plan := strings.ToLower(signals["X-Codex-Plan-Type"])
+@@ -140,7 +148,11 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ 		windows = append(windows, weekly)
+ 	}
+ 	for _, window := range windows {
+-		if until := window.exhaustedUntil(observedAt); until.After(facts.exhaustedUntil) {
++		until := window.exhaustedUntil(observedAt)
++		if facts.fullSpend && (window.length == 5*time.Hour || (hasWeekly && window == weekly)) && until.After(facts.codexLimit) {
++			facts.codexLimit = until
++		}
++		if until.After(facts.exhaustedUntil) {
+ 			facts.exhaustedUntil = until
+ 		}
+ 	}
+@@ -159,6 +171,17 @@ func soonestResetFactsFor(auth *Auth) soonestResetFacts {
+ // credential whose weekly reset is known rank as unknown. A rejection without windows still
+ // keeps the credential used up until it ends.
+ func (f soonestResetFacts) carry(previous soonestResetFacts) soonestResetFacts {
++	if f.fullSpend && previous.codexLimit.After(f.codexLimit) {
++		f.codexLimit = previous.codexLimit
++	}
++	if f.windowed && f.subscription && previous.subscription && f.short.reset.IsZero() && !previous.short.reset.IsZero() {
++		f.short = previous.short
++		if f.short.used >= 1 && f.short.reset.After(f.exhaustedUntil) {
++			f.exhaustedUntil = f.short.reset
++		}
++	} else if f.windowed && !f.short.reset.IsZero() && f.short.reset.Sub(previous.short.reset).Abs() <= 2*time.Second {
++		f.short = f.short.withHistory(previous.short)
++	}
+ 	if f.windowed || !previous.windowed || f.subscription != previous.subscription {
+ 		return f
+ 	}
+@@ -256,6 +279,16 @@ func soonestResetUnreserved(auths []*Auth, known map[string]soonestResetFacts, n
+ 		if !ok {
+ 			facts = soonestResetFactsFor(candidate)
+ 		}
++		until := facts.codexLimit
++		if candidate.Provider == "claude" && facts.subscription {
++			until = facts.exhaustedUntil
++		}
++		if until.After(now) {
++			if earliest.IsZero() || until.Before(earliest) {
++				earliest = until
++			}
++			continue
++		}
+ 		switch facts.reserveTier(now) {
+ 		case soonestResetTierUsable:
+ 			usable = append(usable, candidate)
+@@ -419,7 +452,12 @@ func (m *Manager) withSoonestResetFactsForSelector(ctx context.Context, selector
+ 			ids = append(ids, auth.ID)
+ 		}
+ 	}
+-	return withSoonestResetFacts(ctx, m.scheduler.soonestResetFacts(ids))
++	facts := m.scheduler.soonestResetFacts(ids)
++	if affinity, ok := selector.(*SessionAffinitySelector); ok {
++		reset := affinity.fallback.(*SoonestResetSelector)
++		reset.seedClaudeQuota(auths, facts, time.Now())
++	}
++	return withSoonestResetFacts(ctx, facts)
+ }
+ 
+ // pickSoonestResetAuth returns the auth whose weekly usage window resets soonest, ranking an
+diff --git a/sdk/cliproxy/service_config.go b/sdk/cliproxy/service_config.go
+index 20392fb..e27d2bb 100644
+--- a/sdk/cliproxy/service_config.go
++++ b/sdk/cliproxy/service_config.go
+@@ -2,6 +2,7 @@ package cliproxy
+ 
+ import (
+ 	"context"
++	"os"
+ 	"slices"
+ 	"strings"
+ 	"time"
+@@ -137,7 +138,7 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
+ 	case "fill-first":
+ 		selector = &coreauth.FillFirstSelector{}
+ 	case "soonest-reset":
+-		selector = &coreauth.SoonestResetSelector{}
++		selector = coreauth.NewSoonestResetSelector(os.Getenv("CPA_CLAUDE_SNAPSHOTS"))
+ 	default:
+ 		selector = &coreauth.RoundRobinSelector{}
+ 	}
