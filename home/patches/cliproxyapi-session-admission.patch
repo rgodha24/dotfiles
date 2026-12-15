@@ -526,7 +526,7 @@ index 0000000..2caea7c
 +			return 0
 +		}
 +	}
-+	return 5 * rate
++	return 20 * rate
 +}
 +
 +// Called under s.mu on affinity misses. The manager uses "mixed" for both
@@ -608,7 +608,7 @@ new file mode 100644
 index 0000000..964fcef
 --- /dev/null
 +++ b/sdk/cliproxy/auth/session_admission_test.go
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,483 @@
 +package auth
 +
 +import (
@@ -764,7 +764,7 @@ index 0000000..964fcef
 +			t.Fatalf("first pick %s", picked.ID)
 +		}
 +	}
-+	if seen["soon"] != 5 || seen["later"] != 3 {
++	if seen["soon"] != 7 || seen["later"] != 1 {
 +		t.Fatalf("restart got %v", seen)
 +	}
 +	facts := map[string]soonestResetFacts{"soon": soonestResetFactsFor(claudeSubscription("soon", now, claudeWeeklyUsedSignals(now, now.Add(time.Hour), .77)))}
@@ -799,7 +799,7 @@ index 0000000..964fcef
 +	pick(fast, "overflow", "weekly")
 +	pick(context.Background(), "recovered", "short")
 +	w := admissionWindow{used: .8, reset: now.Add(4 * time.Hour)}
-+	if w.weight(now) >= 1 || w.weight(now.Add(230*time.Minute)) <= 1 {
++	if w.weight(now) <= 0 || w.weight(now.Add(230*time.Minute)) <= w.weight(now) {
 +		t.Fatal("remaining capacity must get more urgent near reset")
 +	}
 +}
@@ -845,14 +845,19 @@ index 0000000..964fcef
 +		}
 +	}
 +	short := claudeSubscription("short", now, claudeWeeklySignals(now, now.Add(12*time.Hour)))
-+	// 90% left with 4h to go earns just over one share. The eight sessions
++	// 90% left with 4h to go earns most new sessions. The eight sessions
 +	// on the now-ineligible account must not increase that allowance.
 +	short.Quota.Signals["Anthropic-Ratelimit-Unified-5h-Reset"] = epochSignal(now.Add(4 * time.Hour))
-+	for i, want := range []*Auth{short, short, late} {
++	seen := map[string]int{}
++	for i := range 8 {
 +		got, err := s.Pick(context.Background(), "mixed", "m", admissionOptions("new"+strconv.Itoa(i)), []*Auth{short, late})
-+		if err != nil || got != want {
-+			t.Fatalf("pool change pick %d = %v %v", i, got, err)
++		if err != nil {
++			t.Fatal(err)
 +		}
++		seen[got.ID]++
++	}
++	if seen["short"] != 7 || seen["late"] != 1 {
++		t.Fatalf("pool change got %v", seen)
 +	}
 +}
 +

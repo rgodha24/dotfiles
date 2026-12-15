@@ -23,8 +23,8 @@
     codex = home / ".codex/config.toml"
     codex.parent.mkdir(exist_ok=True)
     doc = tomlkit.parse(codex.read_text()) if codex.exists() else tomlkit.document()
-    doc["model_provider"] = "cliproxy"
-    doc.setdefault("model_providers", tomlkit.table())["cliproxy"] = {
+    providers = doc.setdefault("model_providers", tomlkit.table())
+    providers["cliproxy"] = {
         "name": "CLIProxyAPI",
         "base_url": "${hub}/v1",
         "wire_api": "responses",
@@ -32,6 +32,23 @@
         "supports_websockets": True,
         "experimental_bearer_token": "cliproxy",
     }
+    # linux: codex goes through the thin relay (home/codex-proxy.nix); `-c model_provider=cliproxy` to go back
+    if ${
+      if unstable.stdenv.hostPlatform.isLinux
+      then "True"
+      else "False"
+    }:
+        providers["codexproxy"] = {
+            "name": "codex-proxy",
+            "base_url": "http://127.0.0.1:8320/v1",
+            "wire_api": "responses",
+            "requires_openai_auth": False,
+            "supports_websockets": True,
+            "experimental_bearer_token": "codex-proxy",
+        }
+        doc["model_provider"] = "codexproxy"
+    else:
+        doc["model_provider"] = "cliproxy"
     codex.write_text(tomlkit.dumps(doc))
 
     claude = home / ".claude/settings.json"

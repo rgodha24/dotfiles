@@ -1,0 +1,11 @@
+diff --git a/internal/runtime/executor/codex_executor_request.go b/internal/runtime/executor/codex_executor_request.go
+--- a/internal/runtime/executor/codex_executor_request.go
++++ b/internal/runtime/executor/codex_executor_request.go
+@@ -31,6 +31,6 @@
+ 
+ const (
+-	codexUserAgent             = "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)"
++	codexUserAgent             = "codex-tui/0.178.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.178.0)"
+ 	codexOriginator            = "codex-tui"
+ 	codexDefaultImageToolModel = "gpt-image-2"
+ 	codexResponsesLiteHeader   = "X-OpenAI-Internal-Codex-Responses-Lite"

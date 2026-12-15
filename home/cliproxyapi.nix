@@ -33,6 +33,7 @@
       ./patches/cliproxyapi-codex-bootstrap-timing.patch
       ./patches/cliproxyapi-codex-same-auth-retry.patch
       ./patches/cliproxyapi-session-admission.patch
+      ./patches/cliproxyapi-codex-client-version.patch
     ];
 
     subPackages = ["cmd/server"];
