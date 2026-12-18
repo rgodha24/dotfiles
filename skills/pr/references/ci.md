@@ -100,7 +100,7 @@ Fix CI in its own commit with a real subject (`chore: fix editor e2e tests`,
 possible reproduce locally first so the push isn't a guess — run the same
 command the failing step ran.
 
-After pushing a CI fix, update the clank block's test plan if what you
+After pushing a CI fix, update the body's before/after if what you
 verified changed, following the re-read-before-edit rule in SKILL.md.
 
 ## Loop with the bots

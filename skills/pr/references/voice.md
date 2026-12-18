@@ -121,8 +121,7 @@ never appear. Length rarely passes 7 words after the colon.
 
 These samples still carry the old `## Summary` / `## Test Plan` scaffold
 because that's what the template gave him. The skill now drops that
-scaffold: his words go in bare, and the test plan is written under
-`# clank`. Read these for tone only.
+scaffold: his words go in bare, and the evidence follows them. Read these for tone only.
 
 Short. Lowercase. Contractions without apostrophes (`doesnt`, `dont`,
 `thats`, `isnt`, `didnt`, `its`). Slang and abbreviations: `basically`,
@@ -252,13 +251,7 @@ me`, `read it / run in dev / merge / run in prod`.
 
 `Stacked on #N.`, `Follow-up to #N.`, `Fixes ENG-NNNN.`, `Supersedes #N.`,
 `**Stack 2/3** — base: … → followed by …`, `Pair with mintlify/server#N`
-all came from AI-written PRs. Put them in the clank block. What he writes
+all came from AI-written PRs. They go on the bookkeeping line, not in his words. What he writes
 himself is looser and stays in his part: `regressed in #N`, `depends on
 <url>`, `related: #N`, `see mint PR <url>`, `test with the related mint pr`,
 `its readonly until all the backend work is done!`.
-
-## Clank markers he has used (standardize on the collapsed `clank context (clickme)` block)
-
-`# clank` · `## Summary (clanked)` · `below is clanked` ·
-`## BELOW IS ALL CLANKED` · `this is what we r bundling according to clank` ·
-`my claude wrote some tests …`.

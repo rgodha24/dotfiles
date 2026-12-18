@@ -31,6 +31,13 @@
 in {
   home.packages = [t3code-wrapped agents.packages.${system}.agy];
 
+  xdg.configFile."systemd/user/app-t3code-agents.slice.d/io.conf" = lib.mkIf pkgs.stdenv.isLinux {
+    text = ''
+      [Slice]
+      IOReadBandwidthMax=/dev/nvme0n1 300M
+    '';
+  };
+
   systemd.user.startServices = "sd-switch";
 
   systemd.user.services.t3code = {

@@ -3,6 +3,7 @@
 # and in the NixOS manual (accessible by running 'nixos-help').
 {
   config,
+  options,
   pkgs,
   unstable,
   home-manager,
@@ -216,7 +217,22 @@
   # Display manager for graphical login
   services.displayManager.sddm.enable = true;
   services.displayManager.sddm.wayland.enable = true;
+  # Weston (the greeter) grabs the first DRM card, the amdgpu iGPU, which has
+  # nothing plugged in, so it exits instantly and the screen stays black.
+  # Point it at the NVIDIA card; --drm-device wants a sysname, not a path.
+  services.displayManager.sddm.wayland.compositorCommand = let
+    default = options.services.displayManager.sddm.wayland.compositorCommand.default;
+  in
+    toString (pkgs.writeShellScript "sddm-weston-nvidia" ''
+      exec ${default} --drm-device="$(basename "$(readlink -f /dev/dri/nvidia-card)")" "$@"
+    '');
   services.displayManager.defaultSession = "hyprland";
+  # The HDMI TV drops hotplug for a moment while it re-syncs to a new mode;
+  # the SDDM greeter crashes when it sees zero outputs, Hyprland copes fine.
+  services.displayManager.autoLogin = {
+    enable = true;
+    user = "rgodha";
+  };
 
   # Enable sound with pipewire.
   services.pulseaudio.enable = false;

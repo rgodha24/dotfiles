@@ -18,7 +18,7 @@ preview; subject to change. Requires the repo to have stacked PRs enabled
 
 ## Where the stack note goes
 
-The clank block opens with `Stacked on #N.` (multi-PR stacks:
+The body's bookkeeping line is `Stacked on #N.` (multi-PR stacks:
 `Stack 2/3, base #N, followed by #M`). That line is AI bookkeeping, so it
 never goes in his part. Keep it even when using `gh stack`, since the
 Linear/Slack preview won't show the stack map.

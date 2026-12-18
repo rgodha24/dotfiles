@@ -2,7 +2,9 @@
 // No retries, no body rewriting — the client sees exactly what chatgpt.com sends, like native codex.
 //
 // Routing: seats with a live 5h window (team) round-robin for new sessions; weekly-only seats
-// (pro / pro lite) take overflow once every 5h seat is capped. Sessions stay on their seat while it
+// (pro / pro lite) take overflow once every 5h seat is capped; capped seats with workspace usage
+// credits come after that. A seat that keeps answering server_is_overloaded drops below all of
+// those for a few minutes. Sessions stay on their seat while it
 // stays eligible: a session only moves when its seat is blocked, never to chase a better seat
 // (a move re-sends the whole context uncached).
 //
@@ -43,6 +45,9 @@ type Account = {
   lastAssigned: number;
   refreshing?: Promise<void>;
   stats: Stats;
+  credits: boolean; // capped seat can still run on workspace usage credits
+  creditsBlockedUntil: number;
+  overloads: number[];
 };
 
 const accounts = new Map<string, Account>();
@@ -86,6 +91,9 @@ function reload() {
       windows: [],
       lastAssigned: 0,
       stats: { ok: 0, overloaded: 0, limited: 0, failed: 0 },
+      credits: false,
+      creditsBlockedUntil: 0,
+      overloads: [],
     } as Account;
     Object.assign(acct, {
       mtime,
@@ -160,6 +168,9 @@ async function poll(acct: Account) {
     const body: any = await res.json();
     const rl = body.rate_limit ?? {};
     acct.allowed = rl.allowed !== false && rl.limit_reached !== true;
+    const credits = body.credits ?? {};
+    acct.credits =
+      credits.has_credits === true && credits.overage_limit_reached !== true && body.spend_control?.reached !== true;
     acct.windows = [rl.primary_window, rl.secondary_window]
       .filter(Boolean)
       .map((w: any) => ({
@@ -192,6 +203,8 @@ function observeRateLimits(acct: Account, ev: any) {
 }
 
 function markLimited(acct: Account) {
+  // a limit error on a seat that was already capped means its credits ran out too
+  if (!acct.allowed) acct.creditsBlockedUntil = Date.now() + 10 * 60_000;
   if (!acct.allowed) return;
   acct.allowed = false;
   log("limited", acct.label);
@@ -201,8 +214,16 @@ function markLimited(acct: Account) {
 // ---------- routing ----------
 
 const hasFiveHour = (a: Account) => a.windows.some((w) => w.minutes === 300);
-const tier = (a: Account) => (hasFiveHour(a) ? 0 : 1);
-const eligible = (a: Account) => !a.disabled && a.allowed;
+const OVERLOAD_WINDOW_MS = 5 * 60_000;
+function overloaded(a: Account) {
+  const cutoff = Date.now() - OVERLOAD_WINDOW_MS;
+  a.overloads = a.overloads.filter((t) => t > cutoff);
+  return a.overloads.length >= 2;
+}
+const onCredits = (a: Account) => !a.allowed;
+const tier = (a: Account) => (onCredits(a) ? 2 : hasFiveHour(a) ? 0 : 1) + (overloaded(a) ? 3 : 0);
+const eligible = (a: Account) =>
+  !a.disabled && (a.allowed || (a.credits && a.creditsBlockedUntil < Date.now()));
 
 function pick(sessionKey: string | null, assign: boolean): Account | undefined {
   const now = Date.now();
@@ -280,6 +301,9 @@ function scan(acct: Account, text: string): "ok" | "overloaded" | "limited" | "f
 
 function record(acct: Account, outcome: keyof Stats, what: string, key: string | null, started: number) {
   acct.stats[outcome]++;
+  if (outcome === "overloaded") acct.overloads.push(Date.now());
+  // the turn already failed, so re-picking costs nothing extra; lets the retry land elsewhere
+  if (key && (outcome === "overloaded" || outcome === "limited")) sessions.delete(key);
   log(what, `sess=${short(key)}`, `acct=${acct.label}`, outcome, `${((Date.now() - started) / 1000).toFixed(1)}s`);
 }
 
@@ -376,6 +400,9 @@ function status() {
       plan: a.plan,
       eligible: eligible(a),
       tier: tier(a),
+      onCredits: onCredits(a),
+      credits: a.credits,
+      overloads5m: a.overloads.length,
       windows: a.windows.map((w) => ({ used: w.used, minutes: w.minutes, resetAt: new Date(w.resetAt).toISOString() })),
       stats: a.stats,
     })),

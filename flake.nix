@@ -21,6 +21,10 @@
     lumen = {
       url = "github:rgodha24/lumen";
     };
+    helium = {
+      url = "github:oxcl/nix-flake-helium-browser";
+      inputs.nixpkgs.follows = "pkgsunstable";
+    };
     # agy, claude-code, codex, herdr, opencode, pi, t3code on their fastest channels, bumped hourly
     agents = {
       url = "github:rgodha24/agents.nix";
@@ -37,6 +41,7 @@
     ghfs,
     lumen,
     agents,
+    helium,
     ...
   }: let
     linuxSystem = "x86_64-linux";
@@ -77,6 +82,7 @@
       };
       modules = [
         ghfs.homeManagerModules.default
+        helium.homeModules.default
         ./home.nix
       ];
     };

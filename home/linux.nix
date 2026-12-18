@@ -51,6 +51,13 @@
     ])
     ++ [fenixPkgs.stable.toolchain];
 
+  programs.helium = {
+    enable = true;
+    # Hyprland rejects Chromium's wp-color-manager request ("Custom primaries
+    # aren't supported") and Helium crashes on startup without this.
+    flags = ["--disable-features=WaylandWpColorManagerV1"];
+  };
+
   # Hyprland configuration
   wayland.windowManager.hyprland = {
     enable = true;

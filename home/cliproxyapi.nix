@@ -54,9 +54,11 @@
 
   cpaHome = "${config.home.homeDirectory}/.cli-proxy-api";
   secretsDir = "${cpaHome}/secrets";
+  openAICompatModelsURL = "https://opencode.ai/inference/go/openai/v1/models";
+  openAICompatModelsCache = "${cpaHome}/opencode-go-models.yaml";
 
   anthropicKeys = ["anthropic-gatech" "anthropic-gmail"];
-  apiKeyNames = ["opencode-go-key" "openai-api"] ++ anthropicKeys;
+  apiKeyNames = ["opencode-go-key" "opencode-tesser-key" "openai-api"] ++ anthropicKeys;
   secretNames = ["management-key"] ++ apiKeyNames;
 
   codexOverloadErrors = [
@@ -136,17 +138,12 @@
           x-opencode-session = "$CPA-SESSION-ID";
           User-Agent = "$User-Agent";
         };
-        keys = [{api-key = "@opencode-go-key@";}];
-        models = map (name: {inherit name;}) [
-          "kimi-k3.1-pro"
-          "kimi-k3"
-          "glm-5.3"
-          "glm-5.3-flash"
-          "deepseek-v4-pro"
-          "deepseek-v4.1-flash"
-          "mimo-v2.6-pro"
-          "minimax-m3.1-flash"
+        keys = [
+          {api-key = "@opencode-go-key@";}
+          {api-key = "@opencode-tesser-key@";}
         ];
+        # Filled from the upstream model list by prepare; CLIProxyAPI requires an explicit list here.
+        models = [];
       }
     ];
   };
@@ -158,10 +155,33 @@
   prepare = unstable.writeShellScript "cliproxyapi-prepare" ''
     set -euo pipefail
     umask 077
-    export PATH=${lib.makeBinPath [unstable.coreutils unstable.gnused]}
+    export PATH=${lib.makeBinPath [unstable.coreutils unstable.diffutils unstable.gnused]}
     cd ${cpaHome}
     tmp=$(mktemp .config.yaml.XXXXXXXX)
-    trap 'rm -f "$tmp"' EXIT
+    modelsTmp=$(mktemp .models.XXXXXXXX)
+    resolvedTmp=$(mktemp .config.resolved.XXXXXXXX)
+    trap 'rm -f "$tmp" "$modelsTmp" "$resolvedTmp"' EXIT
+
+    # Fetch the Go model list instead of pinning it in Nix. Keep the last good list if the fetch fails.
+    fetched=
+    for keyName in opencode-go-key opencode-tesser-key; do
+      key=$(cat ${secretsDir}/"$keyName" 2>/dev/null || true)
+      [ -n "$key" ] || continue
+      if ${unstable.curl}/bin/curl -fsS --max-time 10 ${openAICompatModelsURL} \
+          -H "Authorization: Bearer $key" |
+        ${unstable.jq}/bin/jq -er '.data | map(select((.type // "chat") == "chat")) | select(length > 0) | .[] | "- name: \(.id | @json)"' > "$modelsTmp"; then
+        fetched=1
+        break
+      fi
+    done
+    if [ -n "$fetched" ]; then
+      cp -f "$modelsTmp" ${openAICompatModelsCache}
+    elif [ -f ${openAICompatModelsCache} ]; then
+      cp -f ${openAICompatModelsCache} "$modelsTmp"
+    else
+      : > "$modelsTmp"
+    fi
+
     cp ${configTemplate} "$tmp"
     if [ -f config.yaml ]; then
       serverId=$(sed -nE 's/^  server-id: ([0-9a-f-]{36})$/\1/p' config.yaml)
@@ -172,7 +192,24 @@
     for name in ${lib.concatStringsSep " " secretNames}; do
       ${unstable.replace-secret}/bin/replace-secret "@$name@" ${secretsDir}/$name "$tmp"
     done
-    mv -fT "$tmp" config.yaml
+
+    if [ -s "$modelsTmp" ]; then
+      ${unstable.gawk}/bin/awk -v models_file="$modelsTmp" '
+        /^[[:space:]]*models: \[\]$/ {
+          indent = $0
+          sub(/models: \[\]$/, "", indent)
+          print indent "models:"
+          while ((getline line < models_file) > 0) print indent "  " line
+          close(models_file)
+          next
+        }
+        { print }
+      ' "$tmp" > "$resolvedTmp"
+      mv -fT "$resolvedTmp" "$tmp"
+    fi
+    if ! cmp -s "$tmp" config.yaml; then
+      mv -fT "$tmp" config.yaml
+    fi
 
     if [ "''${1:-}" = --reload ]; then
       exit 0
@@ -219,8 +256,7 @@ in {
     if [[ "$proxyPid" =~ ^[1-9][0-9]*$ ]]; then
       if [[ ! /proc/$proxyPid/exe -ef ${executable} ]]; then
         run ${config.systemd.user.systemctlPath} --user restart cliproxyapi.service
-      elif ! grep -Fxq "X-Restart-Triggers=${configTemplate}" \
-          "''${oldGenPath:-}/home-files/.config/systemd/user/cliproxyapi.service" 2>/dev/null; then
+      else
         run ${prepare} --reload
       fi
     fi
