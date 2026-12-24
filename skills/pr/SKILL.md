@@ -122,6 +122,10 @@ These matter more than the template.
 - Backtick identifiers, paths, and commands.
 - Bullets only for genuinely parallel items. Three bullets max before you
   should be using a visual instead.
+- Describe the PR at its current head, and update the body on every push. No
+  review rounds, earlier designs or "folded in", unless he asked for the change.
+- No terms coined in agent threads ("live plane", "parity", "ladder"). Use the
+  words recent commits on main use.
 - If the body is long, the PR is probably too big. Say so; don't pad.
 
 ## Before opening

@@ -1,0 +1,53 @@
+// Counts bytes per process and remote IPv4 address. Runs inside the
+// send/receive calls, so short-lived connections count too.
+// traffic.py drops LAN, docker and tailnet addresses; loopback is dropped
+// here because local databases make a lot of it.
+config = {
+  max_map_keys = 65536;
+}
+
+// Addresses are in network byte order: the first octet is the lowest byte.
+fexit:vmlinux:tcp_sendmsg /(int32)retval > 0/ {
+  $ip = (uint32)args.sk->__sk_common.skc_daddr;
+  if (($ip & 0xff) != 127) {
+    @up[pid, $ip, curtask->group_leader->comm] = sum((uint64)retval);
+  }
+}
+
+fentry:vmlinux:tcp_cleanup_rbuf /args.copied > 0/ {
+  $ip = (uint32)args.sk->__sk_common.skc_daddr;
+  if (($ip & 0xff) != 127) {
+    @down[pid, $ip, curtask->group_leader->comm] = sum((uint64)args.copied);
+  }
+}
+
+// Unconnected UDP sockets carry the peer in the message, not the socket.
+fexit:vmlinux:udp_sendmsg /(int32)retval > 0/ {
+  $ip = (uint32)args.sk->__sk_common.skc_daddr;
+  if (args.msg->msg_name != 0) {
+    $ip = (uint32)((struct sockaddr_in *)args.msg->msg_name)->sin_addr.s_addr;
+  }
+  if (($ip & 0xff) != 127) {
+    @up[pid, $ip, curtask->group_leader->comm] = sum((uint64)retval);
+  }
+}
+
+// flags & 2 is MSG_PEEK: the same bytes are read again later.
+fexit:vmlinux:udp_recvmsg /(int32)retval > 0 && (args.flags & 2) == 0/ {
+  $ip = (uint32)args.sk->__sk_common.skc_daddr;
+  if (args.msg->msg_name != 0) {
+    $ip = (uint32)((struct sockaddr_in *)args.msg->msg_name)->sin_addr.s_addr;
+  }
+  if (($ip & 0xff) != 127) {
+    @down[pid, $ip, curtask->group_leader->comm] = sum((uint64)retval);
+  }
+}
+
+interval:s:10 {
+  print(@up);
+  clear(@up);
+  print(@down);
+  clear(@down);
+  // empty maps print nothing, so tell the logger to save anyway
+  printf("tick\n");
+}

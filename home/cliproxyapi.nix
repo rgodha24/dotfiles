@@ -34,6 +34,9 @@
       ./patches/cliproxyapi-codex-same-auth-retry.patch
       ./patches/cliproxyapi-session-admission.patch
       ./patches/cliproxyapi-codex-client-version.patch
+      # Register claude-opus-5-6 in the embedded model catalog and give it the
+      # same request handling as claude-opus-5-5 until upstream ships it.
+      ./patches/cliproxyapi-opus-5-6.patch
     ];
 
     subPackages = ["cmd/server"];
@@ -58,6 +61,11 @@
   openAICompatModelsCache = "${cpaHome}/opencode-go-models.yaml";
 
   anthropicKeys = ["anthropic-gatech" "anthropic-gmail"];
+  modelsCatalogURLs = [
+    "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json"
+    "https://models.router-for.me/models.json"
+  ];
+  modelsCatalogFile = "${cpaHome}/models-catalog.json";
   apiKeyNames = ["opencode-go-key" "opencode-tesser-key" "openai-api"] ++ anthropicKeys;
   secretNames = ["management-key"] ++ apiKeyNames;
 
@@ -106,6 +114,10 @@
 
     oauth.auth-dir = cpaHome;
     oauth.request-scoped-errors.codex = codexOverloadErrors;
+
+    # Read the model catalog from the local file prepared below instead of the
+    # remote catalog, so claude-opus-5-6 stays registered until upstream ships it.
+    models.catalog = modelsCatalogFile;
 
     # Paid keys rank below subscriptions (priority 0).
     api-keys.claude = [
@@ -160,7 +172,9 @@
     tmp=$(mktemp .config.yaml.XXXXXXXX)
     modelsTmp=$(mktemp .models.XXXXXXXX)
     resolvedTmp=$(mktemp .config.resolved.XXXXXXXX)
-    trap 'rm -f "$tmp" "$modelsTmp" "$resolvedTmp"' EXIT
+    catalogTmp=$(mktemp .models-catalog.XXXXXXXX)
+    catalogResolved=$(mktemp .models-catalog.resolved.XXXXXXXX)
+    trap 'rm -f "$tmp" "$modelsTmp" "$resolvedTmp" "$catalogTmp" "$catalogResolved"' EXIT
 
     # Fetch the Go model list instead of pinning it in Nix. Keep the last good list if the fetch fails.
     fetched=
@@ -180,6 +194,40 @@
       cp -f ${openAICompatModelsCache} "$modelsTmp"
     else
       : > "$modelsTmp"
+    fi
+
+    # Refresh the local model catalog: fetch the upstream remote catalog and
+    # inject claude-opus-5-6 if upstream has not shipped it yet. Keep the last
+    # good catalog on fetch or parse failure; an entirely missing catalog file
+    # falls back to the embedded (patched) catalog in the binary.
+    catalogFetched=
+    for url in ${lib.concatStringsSep " " modelsCatalogURLs}; do
+      if ${unstable.curl}/bin/curl -fsS --max-time 20 "$url" > "$catalogTmp"; then
+        catalogFetched=1
+        break
+      fi
+    done
+    if [ -n "$catalogFetched" ]; then
+      if ${unstable.jq}/bin/jq -e '
+        if any(.claude[]?; .id == "claude-opus-5-6") then .
+        else .claude += [{
+          id: "claude-opus-5-6",
+          native_capabilities: {web_search: true},
+          object: "model",
+          created: 1797811200,
+          owned_by: "anthropic",
+          type: "claude",
+          display_name: "Claude Opus 5.6",
+          description: "Latest premium model combining maximum intelligence with practical performance",
+          context_length: 1000000,
+          max_completion_tokens: 128000,
+          thinking: {zero_allowed: false, dynamic_allowed: true, levels: ["low", "medium", "high", "xhigh", "max"]},
+          supportedInputModalities: ["text", "image"],
+          supportedOutputModalities: ["text"]
+        }]
+        end' "$catalogTmp" > "$catalogResolved"; then
+        mv -f "$catalogResolved" ${modelsCatalogFile}
+      fi
     fi
 
     cp ${configTemplate} "$tmp"
