@@ -58,6 +58,7 @@
         ANTHROPIC_BASE_URL="${hub}",
         ANTHROPIC_AUTH_TOKEN="cliproxy",
     )
+    settings["cleanupPeriodDays"] = max(settings.get("cleanupPeriodDays", 0), 365)
     claude.write_text(json.dumps(settings, indent=2) + "\n")
   '';
   piModels = withHub "models.json" ../pi/models.json;
